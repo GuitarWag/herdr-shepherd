@@ -86,6 +86,18 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         }
         return interactive::run(args.iter().any(|arg| arg == "--dry-run"));
     }
+    if let Some(command @ ("--hold" | "--resume")) = args.first().map(String::as_str) {
+        if args.len() > 1 {
+            return Err(format!("usage: herdr-shepherd {command}").into());
+        }
+        let report = if command == "--hold" {
+            mail::hold()?
+        } else {
+            mail::resume()?
+        };
+        println!("{report}");
+        return Ok(());
+    }
     if args.first().map(String::as_str) == Some("--install") {
         return install::run(&args[1..]);
     }

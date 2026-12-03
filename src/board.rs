@@ -242,9 +242,13 @@ impl Board {
                     .map_or("", |(task, _)| task)
                     .to_owned();
                 match crate::mail::deliver(&task, &to, &text, false) {
-                    Ok((id, name, _)) => {
+                    Ok((id, name, _, held)) => {
                         self.modal = None;
-                        self.notice = format!("Sent {id} to {name}.");
+                        self.notice = if held {
+                            format!("Held {id} for {name}. Press p to resume mail.")
+                        } else {
+                            format!("Sent {id} to {name}.")
+                        };
                         self.stale = true;
                     }
                     Err(error) => modal.fail(error.to_string()),
@@ -378,6 +382,17 @@ impl Board {
             },
             KeyCode::Char('r') => self.read_next(),
             KeyCode::Char('a') => self.add_worker()?,
+            KeyCode::Char('p') => {
+                let result = if crate::mail::held() {
+                    crate::mail::resume()
+                } else {
+                    crate::mail::hold()
+                };
+                match result {
+                    Ok(report) => self.notice = report.replace('\n', " "),
+                    Err(error) => self.message = error.to_string(),
+                }
+            }
             KeyCode::Down | KeyCode::Char('j') => self.list.select_next(),
             KeyCode::Up | KeyCode::Char('k') => self.list.select_previous(),
             KeyCode::Home | KeyCode::Char('g') => self.list.select_first(),
@@ -566,10 +581,17 @@ impl Board {
                 .map(|g| g[key].as_u64().unwrap_or(0))
                 .sum::<u64>()
         };
-        let mut summary = vec![Span::styled(
+        let mut summary = Vec::new();
+        if crate::mail::held() {
+            summary.push(Span::styled(
+                "MAIL HELD · ",
+                Style::new().fg(Color::Red).bold(),
+            ));
+        }
+        summary.push(Span::styled(
             format!("{teams} teams"),
             Style::new().fg(MUTED),
-        )];
+        ));
         for (key, color) in [("working", Color::Yellow), ("blocked", Color::Red)] {
             let count = total(key);
             if count > 0 {
@@ -662,6 +684,14 @@ impl Board {
             ("a", "add worker"),
             ("m", "message"),
             ("r", "read"),
+            (
+                "p",
+                if crate::mail::held() {
+                    "resume mail"
+                } else {
+                    "hold mail"
+                },
+            ),
             ("q", "quit"),
         ] {
             spans.push(Span::styled(key, Style::new().fg(ACCENT).bold()));

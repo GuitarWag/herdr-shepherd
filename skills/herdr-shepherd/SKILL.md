@@ -213,6 +213,11 @@ The sender sees the file name change to `<id>.read.md` after the read.
 Each `--send` and `--read` deletes messages older than seven days.
 A new team with the same task name starts with an empty mailbox.
 
+If `--send` reports `Held` and not `Sent`, the user holds the mail while they type in a pane.
+The mailbox stored the message. Do not send it again.
+The recipient gets a pointer when the user runs `herdr-shepherd --resume`.
+Do not run `--resume` yourself. Continue with other work, or end your turn.
+
 ## Direct several teams
 
 A director manages several bosses from one pane.

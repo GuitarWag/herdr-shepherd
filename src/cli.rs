@@ -11,6 +11,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
+       herdr-shepherd --hold | --resume
        hs --template NAME [--branch-name BRANCH] [--destination PATH]
   -h, --help                     Show this help.
   --interactive                  Open the launcher. Piped input uses text prompts.
@@ -38,6 +39,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --dry-run                      Print commands without creating panes.
   --version                      Print the package version.
   --install [check]              Install or check the command and skill links.
+  --hold                         Hold all mail: store messages and type no pointers.
+  --resume                       End the hold and point each agent at its held mail.
 
 One --worker-agent applies to all workers. Multiple entries define each worker.
 A model in an agent entry overrides --boss-model, --worker-model, and --model.

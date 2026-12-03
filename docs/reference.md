@@ -19,6 +19,7 @@ The right panel shows the screen and the unread messages of the selected agent.
 | `a` | Add a worker to the selected team. |
 | `m` | Write a message to the selected agent. |
 | `r` | Open the oldest unread message of the selected agent and mark it read. |
+| `p` | Hold all mail, or end the hold. The header shows `MAIL HELD` while the hold is on. |
 | `q` or Esc | Quit. |
 
 In the message box, Enter sends the message, and Ctrl+J or Alt+Enter starts a new line.
@@ -183,6 +184,22 @@ The target agent runs `--read <id>` to print the complete message.
 Each `--send` and `--read` deletes messages older than seven days.
 A new team with the same task name starts with an empty mailbox.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
+
+### Hold the mail
+
+A pointer that arrives while you type in an agent pane mixes into your input.
+Hold the mail before you type, and resume it after:
+
+```sh
+herdr-shepherd --hold
+herdr-shepherd --resume
+```
+
+The hold applies to all teams and agents.
+While the hold is on, `--send` stores each message and types no pointer, and it reports `Held` and not `Sent`.
+`--resume` ends the hold and types one pointer to each recipient with held messages, for example `2 held message(s) for auth-w1. Run: herdr-shepherd auth --read`.
+The hold also stops the messages between agents, so the team waits until you resume.
+The hold is the file `~/.local/state/herdr-shepherd/hold`. Other tools can check that the file exists before they type into a pane.
 
 ## Direct several teams
 

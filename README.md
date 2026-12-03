@@ -98,6 +98,7 @@ Run `herdr-shepherd` in another herdr pane to keep the board open while the team
 | **a** | Add a worker to the selected team. |
 | **m** | Write a message to the selected agent. |
 | **r** | Read its oldest unread message. |
+| **p** | Hold or resume all mail. |
 | **d** | Start a director. |
 | **q** | Quit the board. |
 
@@ -114,7 +115,9 @@ For messages from a shell, use shepherd's mailbox:
 herdr-shepherd auth --send boss --message "Review the plan before editing."
 ```
 
-Check that the recipient is idle and has no unrelated unsent input before sending. The [agent skill](skills/herdr-shepherd/SKILL.md) covers delegation, checking results, and replies.
+Check that the recipient is idle and has no unrelated unsent input before sending.
+
+Before you type in an agent pane yourself, hold the mail with `herdr-shepherd --hold`, or press **p** on the board. While the hold is on, the mailbox stores each message, but no pointer goes into a pane. After you finish, `herdr-shepherd --resume` gives each recipient one pointer to its held messages. The [agent skill](skills/herdr-shepherd/SKILL.md) covers delegation, checking results, and replies.
 
 ## Coordinate several teams
 

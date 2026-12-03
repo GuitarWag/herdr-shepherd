@@ -1620,6 +1620,50 @@ fn stale_pane_id_resolves_the_sender_from_the_process_tree() {
     assert!(!stdout(&result).contains("Sent"));
 }
 
+fn hold_stores_mail_and_resume_points_each_recipient_once() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1, 2]);
+    let result = f.run(&["--hold"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("Mail is held."));
+    status(&f.run(&["--hold", "extra"]), 2);
+    for to in ["w1", "w1", "w2"] {
+        let result = f.run(&["--send", to, "--message", "while held"]);
+        status(&result, 0);
+        assert!(stdout(&result).contains("Mail is held."));
+    }
+    assert!(
+        f.calls()
+            .iter()
+            .all(|call| call[..2] != ["pane", "send-text"])
+    );
+    let result = f.run(&["--resume"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("Pointed test-w1 at 2 held message(s)."));
+    let calls = f.calls();
+    let pointers: Vec<_> = calls
+        .iter()
+        .filter(|call| call[..2] == ["pane", "send-text"])
+        .collect();
+    assert_eq!(pointers.len(), 2);
+    assert_eq!(pointers[0][2], "pane-1");
+    assert!(
+        pointers[0][3].contains("2 held message(s) for test-w1. Run: herdr-shepherd test --read")
+    );
+    assert_eq!(pointers[1][2], "pane-2");
+    f.env.insert("HERDR_PANE_ID".into(), "pane-1".into());
+    let result = f.run(&["--read"]);
+    assert_eq!(stdout(&result).matches("while held").count(), 2);
+    assert!(stdout(&f.run(&["--resume"])).contains("Mail is not held."));
+    f.clear_calls();
+    status(&f.run(&["--send", "w2", "--message", "after"]), 0);
+    assert!(
+        f.calls()
+            .iter()
+            .any(|call| call[..2] == ["pane", "send-text"])
+    );
+}
+
 fn director_manages_bosses_and_not_workers() {
     let mut f = Fixture::new();
     status(&f.run(&["org", "--director", "--boss-agent", "codex"]), 0);
@@ -1772,6 +1816,7 @@ fn main() {
         dry_run_needs_no_agent_or_herdr_binary,
         workspace_selects_the_herdr_workspace_for_the_tab,
         stale_pane_id_resolves_the_sender_from_the_process_tree,
+        hold_stores_mail_and_resume_points_each_recipient_once,
         add_worker_starts_selected_agent_in_the_current_terminal,
         add_worker_accepts_an_entry_model_from_a_shell_pane,
         add_worker_starts_claude_by_default,

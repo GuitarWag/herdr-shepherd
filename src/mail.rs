@@ -2,7 +2,9 @@ use crate::{Result, cli::Options, optional, process, string};
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    env, fs,
+    env,
+    fs::{self, OpenOptions},
+    io::{ErrorKind, Write},
     path::PathBuf,
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -135,18 +137,29 @@ fn message_id(value: &str) -> Result<()> {
 }
 
 pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
-    let (id, name, path) = deliver(&options.task, to, text, options.dry)?;
+    let (id, name, path, held) = deliver(&options.task, to, text, options.dry)?;
     if options.dry {
         println!("Dry run. No message is stored.");
+    } else if held {
+        println!(
+            "Held {id} for {name}: {}. Mail is held. {name} gets the message after herdr-shepherd --resume.",
+            path.display()
+        );
     } else {
         println!("Sent {id} to {name}: {}", path.display());
     }
     Ok(())
 }
 
-/// Store a message and point the agent at it. Returns the ID, target name and file.
+/// Store a message and point the agent at it. Returns the ID, target name, file,
+/// and whether a global hold kept the pointer back.
 /// `task` resolves `boss` and `wN`, and owns messages to agents outside a team.
-pub fn deliver(task: &str, to: &str, text: &str, dry: bool) -> Result<(String, String, PathBuf)> {
+pub fn deliver(
+    task: &str,
+    to: &str,
+    text: &str,
+    dry: bool,
+) -> Result<(String, String, PathBuf, bool)> {
     let text = text.trim();
     if text.is_empty() {
         return Err("The message is empty.".into());
@@ -187,9 +200,12 @@ pub fn deliver(task: &str, to: &str, text: &str, dry: bool) -> Result<(String, S
     let path = mailbox(task)?.join(format!("{id}.md"));
     if !dry {
         fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
+        if note_held(task, &name)? {
+            return Ok((id, name, path, true));
+        }
     }
     point(dry, &pane, &pointer)?;
-    Ok((id, name, path))
+    Ok((id, name, path, false))
 }
 
 /// Type a pointer into a pane and submit it.
@@ -201,6 +217,83 @@ fn point(dry: bool, pane: &str, pointer: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(500));
     }
     process::run(dry, &["pane", "send-keys", pane, "Enter"])
+}
+
+/// The global hold. While it exists, messages are stored without a pointer,
+/// and each held message adds one line: the task and the recipient.
+fn hold_path() -> Result<PathBuf> {
+    Ok(process::home()?.join(".local/state/herdr-shepherd/hold"))
+}
+
+pub fn held() -> bool {
+    hold_path().is_ok_and(|path| path.exists())
+}
+
+pub fn hold() -> Result<String> {
+    let path = hold_path()?;
+    fs::create_dir_all(path.parent().ok_or("The hold path has no parent.")?)?;
+    OpenOptions::new().create(true).append(true).open(&path)?;
+    Ok(
+        "Mail is held. Messages are stored, and no agent pane gets a pointer. \
+        Run herdr-shepherd --resume to deliver them."
+            .into(),
+    )
+}
+
+/// Record a held message. False when no hold exists.
+fn note_held(task: &str, name: &str) -> Result<bool> {
+    // No create: a resume that removed the hold must not bring it back.
+    match OpenOptions::new().append(true).open(hold_path()?) {
+        Ok(mut file) => {
+            file.write_all(format!("{task}\t{name}\n").as_bytes())?;
+            Ok(true)
+        }
+        Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// End the hold, then point each recipient at its held messages.
+pub fn resume() -> Result<String> {
+    let path = hold_path()?;
+    if !path.exists() {
+        return Ok("Mail is not held.".into());
+    }
+    let agents = agents()?;
+    let taken = path.with_extension(format!("resume-{}", std::process::id()));
+    fs::rename(&path, &taken)?;
+    let mut held: Vec<(String, String, usize)> = Vec::new();
+    for line in fs::read_to_string(&taken)?.lines() {
+        let Some((task, name)) = line.split_once('\t') else {
+            continue;
+        };
+        match held
+            .iter_mut()
+            .find(|entry| entry.0 == task && entry.1 == name)
+        {
+            Some(entry) => entry.2 += 1,
+            None => held.push((task.to_owned(), name.to_owned(), 1)),
+        }
+    }
+    let mut report = vec!["Mail is no longer held.".to_owned()];
+    for (task, name, count) in held {
+        let target = agents.iter().find(|agent| optional(agent, "name") == name);
+        let pointer =
+            format!("{count} held message(s) for {name}. Run: herdr-shepherd {task} --read");
+        let result = match target {
+            _ if crate::cli::task_name(&task).is_err() || pointer.chars().any(char::is_control) => {
+                Err("The hold file has an invalid line.".into())
+            }
+            Some(agent) => point(false, optional(agent, "pane_id"), &pointer),
+            None => Err(format!("No agent is named {name}.").into()),
+        };
+        report.push(match result {
+            Ok(()) => format!("Pointed {name} at {count} held message(s)."),
+            Err(error) => format!("{error} The messages for {name} stay in the {task} mailbox."),
+        });
+    }
+    fs::remove_file(&taken)?;
+    Ok(report.join("\n"))
 }
 
 /// The unread messages of a task for `me` as (ID, sender, first line).
