@@ -64,6 +64,15 @@ pub fn fixture_process(name: &str, args: &[String]) -> Result<i32> {
         "tab create" => json!({"root_pane": {"pane_id": "boss-pane"}}),
         "pane split" => json!({"pane": {"pane_id": format!("worker-{count}")}}),
         "agent list" => json!({"agents": read_json(env::var("HERD_TEST_AGENTS")?) }),
+        "pane process-info" => {
+            let shell = env::var("HERD_TEST_SHELL").unwrap_or_default();
+            match shell.split_once('=') {
+                Some((pane, pid)) if pane == args[3] => {
+                    json!({"process_info": {"pane_id": pane, "shell_pid": pid.parse::<u64>()?}})
+                }
+                _ => json!({"process_info": {"pane_id": args[3]}}),
+            }
+        }
         "pane get" => {
             let panes = read_json(env::var("HERD_TEST_PANES")?);
             if panes.get(&args[2]).is_none() {
@@ -295,7 +304,10 @@ impl Fixture {
             .filter(|call| {
                 !matches!(
                     (call[0].as_str(), call[1].as_str()),
-                    ("agent", "list") | ("pane", "get") | ("tab", "list")
+                    ("agent", "list")
+                        | ("pane", "get")
+                        | ("pane", "process-info")
+                        | ("tab", "list")
                 )
             })
             .collect()

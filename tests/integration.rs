@@ -1583,6 +1583,43 @@ fn send_stores_the_message_and_types_a_short_pointer() {
     assert!(!mailbox.exists());
 }
 
+fn stale_pane_id_resolves_the_sender_from_the_process_tree() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1, 2]);
+    status(&f.run(&["--send", "w2", "--message", "for w2"]), 0);
+    status(&f.run(&["--send", "w1", "--message", "for w1"]), 0);
+    let ps = ["/bin/ps", "/usr/bin/ps"]
+        .into_iter()
+        .find(|path| Path::new(path).is_file())
+        .unwrap();
+    symlink(ps, f.bin.join("ps")).unwrap();
+    // The tab moved: pane-1 keeps its shell, but HERDR_PANE_ID is old.
+    f.env.insert("HERDR_PANE_ID".into(), "old-pane".into());
+    f.env.insert(
+        "HERD_TEST_SHELL".into(),
+        format!("pane-1={}", std::process::id()),
+    );
+    f.clear_calls();
+    status(&f.run(&["--send", "boss", "--message", "done"]), 0);
+    let calls = f.calls();
+    let send = calls
+        .iter()
+        .find(|call| call[..2] == ["pane", "send-text"])
+        .unwrap();
+    assert!(send[3].contains("from test-w1."), "{}", send[3]);
+    let result = f.run(&["test", "--read"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("for w1"));
+    assert!(!stdout(&result).contains("for w2"));
+    f.env.remove("HERD_TEST_SHELL");
+    let result = f.run(&["test", "--read"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("HERDR_PANE_ID old-pane names no herdr pane"));
+    let result = f.run(&["test", "--send", "boss", "--message", "x"]);
+    status(&result, 2);
+    assert!(!stdout(&result).contains("Sent"));
+}
+
 fn director_manages_bosses_and_not_workers() {
     let mut f = Fixture::new();
     status(&f.run(&["org", "--director", "--boss-agent", "codex"]), 0);
@@ -1734,6 +1771,7 @@ fn main() {
         missing_selected_binary_stops_before_tab_creation,
         dry_run_needs_no_agent_or_herdr_binary,
         workspace_selects_the_herdr_workspace_for_the_tab,
+        stale_pane_id_resolves_the_sender_from_the_process_tree,
         add_worker_starts_selected_agent_in_the_current_terminal,
         add_worker_accepts_an_entry_model_from_a_shell_pane,
         add_worker_starts_claude_by_default,

@@ -1,8 +1,10 @@
 use crate::{Result, cli::Options, optional, process, string};
 use serde_json::Value;
 use std::{
+    collections::HashMap,
     env, fs,
     path::PathBuf,
+    process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -50,16 +52,65 @@ fn agents() -> Result<Vec<Value>> {
         .ok_or_else(|| "The herdr agent list is missing.".into())
 }
 
+/// This process and its parents, from `ps`. Empty when `ps` fails.
+fn ancestors() -> Vec<u64> {
+    let Ok(output) = process::output(
+        Command::new("ps").args(["-A", "-o", "pid=,ppid="]),
+        Duration::from_secs(10),
+    ) else {
+        return Vec::new();
+    };
+    let parents: HashMap<u64, u64> = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut ids = line.split_whitespace().map(|id| id.parse().ok());
+            Some((ids.next()??, ids.next()??))
+        })
+        .collect();
+    let mut pids = vec![u64::from(std::process::id())];
+    while let Some(&parent) = parents.get(pids.last().unwrap_or(&0)) {
+        if parent <= 1 || pids.contains(&parent) {
+            break;
+        }
+        pids.push(parent);
+    }
+    pids
+}
+
 /// The registered name of the current pane, or `user` from a pane without a name.
-fn sender(agents: &[Value]) -> String {
+fn sender(agents: &[Value]) -> Result<String> {
     let pane = env::var("HERDR_PANE_ID").unwrap_or_default();
-    agents
+    let name = |agent: &Value| crate::view::default(optional(agent, "name"), "user").to_owned();
+    if pane.is_empty() {
+        return Ok("user".into());
+    }
+    if let Some(agent) = agents
         .iter()
-        .find(|agent| !pane.is_empty() && optional(agent, "pane_id") == pane)
-        .map(|agent| optional(agent, "name"))
-        .filter(|name| !name.is_empty())
-        .unwrap_or("user")
-        .to_owned()
+        .find(|agent| optional(agent, "pane_id") == pane)
+    {
+        return Ok(name(agent));
+    }
+    // A pane move changes the pane ID but not HERDR_PANE_ID.
+    let parents = ancestors();
+    for agent in agents
+        .iter()
+        .filter(|agent| !optional(agent, "name").is_empty())
+    {
+        let shell = process::herdr(&["pane", "process-info", "--pane", optional(agent, "pane_id")])
+            .ok()
+            .and_then(|info| info["process_info"]["shell_pid"].as_u64());
+        if shell.is_some_and(|pid| parents.contains(&pid)) {
+            return Ok(name(agent));
+        }
+    }
+    if process::herdr(&["pane", "get", &pane]).is_ok() {
+        return Ok("user".into());
+    }
+    Err(format!(
+        "HERDR_PANE_ID {pane} names no herdr pane, and no agent pane runs this command. \
+         Run the command from the agent pane."
+    )
+    .into())
 }
 
 /// Accept `boss`, `w1`, or a complete agent name.
@@ -111,7 +162,7 @@ pub fn deliver(task: &str, to: &str, text: &str, dry: bool) -> Result<(String, S
             .ok_or_else(|| format!("No agent is named {name}."))?;
         string(target, "pane_id")?.to_owned()
     };
-    let from = sender(&agents);
+    let from = if dry { "user".into() } else { sender(&agents)? };
     let role = |name: &str| crate::view::team_name(name).map(|(_, role)| role.to_owned());
     if role(&from).as_deref() == Some("director")
         && !matches!(role(&name).as_deref(), Some("boss" | "director"))
@@ -137,14 +188,19 @@ pub fn deliver(task: &str, to: &str, text: &str, dry: bool) -> Result<(String, S
     if !dry {
         fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
     }
+    point(dry, &pane, &pointer)?;
+    Ok((id, name, path))
+}
+
+/// Type a pointer into a pane and submit it.
+fn point(dry: bool, pane: &str, pointer: &str) -> Result<()> {
     // herdr 0.8 has no `agent send`; `pane send-text` types the text and does not submit it.
-    process::run(dry, &["pane", "send-text", &pane, &pointer])?;
+    process::run(dry, &["pane", "send-text", pane, pointer])?;
     // Codex reads an Enter right after fast input as a pasted newline.
     if !dry {
         std::thread::sleep(Duration::from_millis(500));
     }
-    process::run(dry, &["pane", "send-keys", &pane, "Enter"])?;
-    Ok((id, name, path))
+    process::run(dry, &["pane", "send-keys", pane, "Enter"])
 }
 
 /// The unread messages of a task for `me` as (ID, sender, first line).
@@ -200,7 +256,7 @@ pub fn read(options: &Options, id: Option<&str>) -> Result<()> {
         print!("{}", open(&options.task, id)?);
         return Ok(());
     }
-    let me = sender(&agents()?);
+    let me = sender(&agents()?)?;
     let messages = unread(&options.task, &me)?;
     for (id, from, first) in &messages {
         println!("{id}  From: {from}  {first}");

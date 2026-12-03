@@ -92,7 +92,7 @@ fn role(agent: &Value) -> &str {
         .unwrap_or_else(|| default(optional(agent, "agent"), "?"))
 }
 
-fn default<'a>(value: &'a str, fallback: &'a str) -> &'a str {
+pub fn default<'a>(value: &'a str, fallback: &'a str) -> &'a str {
     if value.is_empty() { fallback } else { value }
 }
 
