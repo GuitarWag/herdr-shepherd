@@ -260,17 +260,27 @@ The user can open any pane to check or control the work at that level.
 
 ## Receive results
 
+Run `herdr --version` first. The wait command differs by version.
+
+herdr 0.7:
+
+```sh
+herdr agent wait <task>-w1 --status idle --timeout 600000
+herdr agent read <task>-w1 --lines 80
+```
+
+herdr 0.8 and later:
+
 ```sh
 herdr agent wait <task>-w1 --until idle --until done --timeout 600000
 herdr agent read <task>-w1 --lines 80
 ```
 
+herdr 0.7 has no `--until` option, and the command fails.
+On herdr 0.8, wait for `idle` and `done` together. A worker that finished its turn reports `done`, so waiting for `idle` alone blocks until the timeout.
 The timeout uses milliseconds.
 The agent list can report `done` after a completed turn.
 Treat `done` as ready for another prompt.
-On herdr 0.8, wait for `idle` and `done` together. A worker that finished its turn reports `done`, so waiting for `idle` alone blocks until the timeout.
-herdr 0.7 has no `--until` option. On herdr 0.7, use `herdr agent wait <task>-w1 --status idle --timeout 600000`.
-Run `herdr --version` to find the version.
 `read` returns terminal output, not a structured message or the complete transcript.
 Check that the output answers the task before you treat the worker as finished.
 Request a short result when terminal output is incomplete.
