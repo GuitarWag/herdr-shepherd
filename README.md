@@ -102,6 +102,8 @@ Run `herdr-shepherd` in another herdr pane to keep the board open while the team
 | **d** | Start a director. |
 | **q** | Quit the board. |
 
+To jump to a pane that an agent names, such as `w15:pG`, run `hs focus w15:pG`. It also accepts an agent name, such as `hs focus auth-w1`.
+
 You can also inspect a team from the CLI:
 
 ```sh

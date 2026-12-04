@@ -49,6 +49,17 @@ fn package_root() -> Result<PathBuf> {
     )
 }
 
+/// Show a pane: its agent, or else its tab. herdr accepts a pane ID or an agent name.
+fn focus(target: &str) -> Result<()> {
+    if process::herdr(&["agent", "focus", target]).is_ok() {
+        return Ok(());
+    }
+    let pane = process::herdr(&["pane", "get", target])
+        .map_err(|_| format!("No herdr agent or pane is named {target}."))?;
+    process::herdr(&["tab", "focus", string(&pane["pane"], "tab_id")?])?;
+    Ok(())
+}
+
 fn run(args: &[String], viewer: bool) -> Result<()> {
     if viewer {
         return view::run(args);
@@ -97,6 +108,13 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         };
         println!("{report}");
         return Ok(());
+    }
+    // Two words only, so a team named focus still works.
+    if let [command, target] = args
+        && command == "focus"
+        && !target.starts_with('-')
+    {
+        return focus(target);
     }
     if args.first().map(String::as_str) == Some("--install") {
         return install::run(&args[1..]);

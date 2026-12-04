@@ -1664,6 +1664,20 @@ fn hold_stores_mail_and_resume_points_each_recipient_once() {
     );
 }
 
+fn focus_shows_an_agent_or_the_tab_of_a_pane() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    status(&f.run(&["focus", "w15:pG"]), 0);
+    assert_eq!(f.calls(), [["agent", "focus", "w15:pG"]]);
+    f.clear_calls();
+    f.env.insert("HERD_TEST_ERROR".into(), "agent focus".into());
+    status(&f.run(&["focus", "current-pane"]), 0);
+    assert_eq!(f.calls().last().unwrap(), &["tab", "focus", "other-tab"]);
+    let result = f.run(&["focus", "missing"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("No herdr agent or pane is named missing."));
+}
+
 fn director_manages_bosses_and_not_workers() {
     let mut f = Fixture::new();
     status(&f.run(&["org", "--director", "--boss-agent", "codex"]), 0);
@@ -1817,6 +1831,7 @@ fn main() {
         workspace_selects_the_herdr_workspace_for_the_tab,
         stale_pane_id_resolves_the_sender_from_the_process_tree,
         hold_stores_mail_and_resume_points_each_recipient_once,
+        focus_shows_an_agent_or_the_tab_of_a_pane,
         add_worker_starts_selected_agent_in_the_current_terminal,
         add_worker_accepts_an_entry_model_from_a_shell_pane,
         add_worker_starts_claude_by_default,
