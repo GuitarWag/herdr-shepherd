@@ -306,6 +306,7 @@ impl Fixture {
                     (call[0].as_str(), call[1].as_str()),
                     ("agent", "list")
                         | ("pane", "get")
+                        | ("pane", "read")
                         | ("pane", "process-info")
                         | ("tab", "list")
                 )

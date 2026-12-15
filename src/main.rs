@@ -109,6 +109,12 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         println!("{report}");
         return Ok(());
     }
+    // Internal: the background step of a pointer that waits for a dialog to close.
+    if let [command, pane, pointer] = args
+        && command == "--point"
+    {
+        return mail::point_when_free(pane, pointer);
+    }
     // Two words only, so a team named focus still works.
     if let [command, target] = args
         && command == "focus"

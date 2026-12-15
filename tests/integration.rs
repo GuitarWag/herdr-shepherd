@@ -1494,6 +1494,73 @@ fn omitted_task_uses_the_boss_in_the_current_folder() {
     assert!(!f.home.join(".local/state/herdr-shepherd/mail").exists());
 }
 
+fn pointer_waits_while_the_recipient_shows_a_dialog() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    // The background step checks once and stops, so no process outlives the test.
+    f.env.insert("HERDR_SHEPHERD_POINT_WAIT".into(), "0".into());
+    let mut agents = f.agents();
+    for agent in agents.as_array_mut().unwrap() {
+        if agent["name"] == "test-w1" {
+            agent["agent_status"] = json!("blocked");
+        }
+    }
+    f.save_agents(&agents);
+    let result = f.run(&["--send", "w1", "--message", "a report"]);
+    status(&result, 0);
+    assert!(
+        stdout(&result).contains("shows a dialog, so its pointer waits"),
+        "{}",
+        stdout(&result)
+    );
+    let id = stdout(&result)
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    // The message is stored and readable at once.
+    let read = f.run(&["test", "--read", &id]);
+    status(&read, 0);
+    assert!(stdout(&read).contains("a report"));
+    // The sender typed nothing into the pane of the dialog.
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        !f.calls()
+            .iter()
+            .any(|call| call[..2] == ["pane", "send-text"] && call[2] == "pane-1")
+    );
+    // While the dialog stays, the background step types nothing.
+    let pointer = format!("Message {id} from user. Run: herdr-shepherd test --read {id}");
+    status(&f.run(&["--point", "pane-1", &pointer]), 0);
+    assert!(
+        !f.calls()
+            .iter()
+            .any(|call| call[..2] == ["pane", "send-text"] && call[2] == "pane-1")
+    );
+    // When the dialog is gone, the background step types the pointer and submits it.
+    for agent in agents.as_array_mut().unwrap() {
+        agent["agent_status"] = json!("idle");
+    }
+    f.save_agents(&agents);
+    f.clear_calls();
+    status(&f.run(&["--point", "pane-1", &pointer]), 0);
+    let calls = f.calls();
+    assert!(calls.contains(&vec![
+        "pane".to_owned(),
+        "send-text".into(),
+        "pane-1".into(),
+        pointer.clone()
+    ]));
+    assert!(calls.contains(&vec![
+        "pane".to_owned(),
+        "send-keys".into(),
+        "pane-1".into(),
+        "Enter".into()
+    ]));
+    // --point types only a pointer of herdr-shepherd.
+    status(&f.run(&["--point", "pane-1", "rm -rf /"]), 2);
+}
+
 fn send_stores_the_message_and_types_a_short_pointer() {
     let mut f = Fixture::new();
     f.team(None, None, &[1, 3]);
@@ -1843,6 +1910,7 @@ fn main() {
         team_output_includes_workers_from_other_tabs,
         omitted_task_uses_the_boss_in_the_current_folder,
         send_stores_the_message_and_types_a_short_pointer,
+        pointer_waits_while_the_recipient_shows_a_dialog,
         director_manages_bosses_and_not_workers,
         modes_reject_incompatible_options,
         simultaneous_joins_allocate_distinct_worker_numbers,

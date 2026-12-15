@@ -5,6 +5,7 @@ use std::{
     env,
     fs::{self, OpenOptions},
     io::{ErrorKind, Write},
+    os::unix::process::CommandExt,
     path::PathBuf,
     process::Command,
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -137,12 +138,17 @@ fn message_id(value: &str) -> Result<()> {
 }
 
 pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
-    let (id, name, path, held) = deliver(&options.task, to, text, options.dry)?;
+    let (id, name, path, pointer) = deliver(&options.task, to, text, options.dry)?;
     if options.dry {
         println!("Dry run. No message is stored.");
-    } else if held {
+    } else if pointer == Pointer::Held {
         println!(
             "Held {id} for {name}: {}. Mail is held. {name} gets the message after herdr-shepherd --resume.",
+            path.display()
+        );
+    } else if pointer == Pointer::Waits {
+        println!(
+            "Stored {id} for {name}: {}. {name} shows a dialog, so its pointer waits and is typed when the dialog is gone.",
             path.display()
         );
     } else {
@@ -151,29 +157,43 @@ pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
     Ok(())
 }
 
+/// What happened to the pointer of a stored message.
+#[derive(Debug, PartialEq)]
+pub enum Pointer {
+    /// Typed into the pane of the recipient.
+    Typed,
+    /// Kept back by the global hold.
+    Held,
+    /// The pane shows a dialog; a background process types it when the dialog is gone.
+    Waits,
+}
+
 /// Store a message and point the agent at it. Returns the ID, target name, file,
-/// and whether a global hold kept the pointer back.
+/// and what happened to the pointer.
 /// `task` resolves `boss` and `wN`, and owns messages to agents outside a team.
 pub fn deliver(
     task: &str,
     to: &str,
     text: &str,
     dry: bool,
-) -> Result<(String, String, PathBuf, bool)> {
+) -> Result<(String, String, PathBuf, Pointer)> {
     let text = text.trim();
     if text.is_empty() {
         return Err("The message is empty.".into());
     }
     let name = member(task, to);
     let agents = if dry { Vec::new() } else { agents()? };
-    let pane = if dry {
-        "<pane>".to_owned()
+    let (pane, status) = if dry {
+        ("<pane>".to_owned(), String::new())
     } else {
         let target = agents
             .iter()
             .find(|agent| optional(agent, "name") == name)
             .ok_or_else(|| format!("No agent is named {name}."))?;
-        string(target, "pane_id")?.to_owned()
+        (
+            string(target, "pane_id")?.to_owned(),
+            optional(target, "agent_status").to_owned(),
+        )
     };
     let from = if dry { "user".into() } else { sender(&agents)? };
     let role = |name: &str| crate::view::team_name(name).map(|(_, role)| role.to_owned());
@@ -201,11 +221,94 @@ pub fn deliver(
     if !dry {
         fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
         if note_held(task, &name)? {
-            return Ok((id, name, path, true));
+            return Ok((id, name, path, Pointer::Held));
+        }
+        if dialog_open(&pane, &status) {
+            wait_and_point(&pane, &pointer)?;
+            return Ok((id, name, path, Pointer::Waits));
         }
     }
     point(dry, &pane, &pointer)?;
-    Ok((id, name, path, false))
+    Ok((id, name, path, Pointer::Typed))
+}
+
+/// Text near the bottom of a pane while an agent shows a question or
+/// permission dialog. A pointer typed then becomes the answer to the dialog.
+const DIALOG_MARKS: [&str; 4] = [
+    "Enter to select",
+    "Esc to cancel",
+    "Do you want to proceed",
+    "↑/↓ to navigate",
+];
+
+/// Whether the last lines of a screen show a dialog. Only the bottom counts,
+/// because the conversation above can quote the same words.
+fn screen_shows_dialog(screen: &str) -> bool {
+    let lines: Vec<&str> = screen.trim_end().lines().collect();
+    lines[lines.len().saturating_sub(20)..]
+        .iter()
+        .any(|line| DIALOG_MARKS.iter().any(|mark| line.contains(mark)))
+}
+
+/// Whether a pointer typed into the pane now could answer a dialog. herdr
+/// shows such a pane as blocked; the screen check covers a status that is
+/// seconds old. A pane that cannot be read counts as free, as before.
+fn dialog_open(pane: &str, status: &str) -> bool {
+    if status == "blocked" {
+        return true;
+    }
+    let read = process::output(
+        Command::new("herdr").args([
+            "pane", "read", pane, "--source", "visible", "--format", "text",
+        ]),
+        Duration::from_secs(10),
+    );
+    matches!(read, Ok(out) if out.status.success() && screen_shows_dialog(&String::from_utf8_lossy(&out.stdout)))
+}
+
+/// Start a detached process that types the pointer when the dialog is gone.
+fn wait_and_point(pane: &str, pointer: &str) -> Result<()> {
+    Command::new(env::current_exe()?)
+        .args(["--point", pane, pointer])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .process_group(0)
+        .spawn()?;
+    Ok(())
+}
+
+/// The background step of a pointer that waits: check the pane each 5 s, and
+/// type the pointer when it shows no dialog. Stop after HERDR_SHEPHERD_POINT_WAIT
+/// seconds (default 7200) or when the agent is gone; the message stays readable
+/// with --read.
+pub fn point_when_free(pane: &str, pointer: &str) -> Result<()> {
+    if pointer.chars().any(char::is_control)
+        || !pointer.starts_with("Message m") && !pointer.contains(" held message(s) for ")
+    {
+        return Err("--point takes only a pointer of herdr-shepherd.".into());
+    }
+    let wait = env::var("HERDR_SHEPHERD_POINT_WAIT")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(7200u64);
+    let deadline = std::time::Instant::now() + Duration::from_secs(wait);
+    loop {
+        let agents = agents()?;
+        let Some(agent) = agents
+            .iter()
+            .find(|agent| optional(agent, "pane_id") == pane)
+        else {
+            return Ok(());
+        };
+        if !dialog_open(pane, optional(agent, "agent_status")) {
+            return point(false, pane, pointer);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_secs(5));
+    }
 }
 
 /// Type a pointer into a pane and submit it.
@@ -284,11 +387,19 @@ pub fn resume() -> Result<String> {
             _ if crate::cli::task_name(&task).is_err() || pointer.chars().any(char::is_control) => {
                 Err("The hold file has an invalid line.".into())
             }
-            Some(agent) => point(false, optional(agent, "pane_id"), &pointer),
+            Some(agent)
+                if dialog_open(optional(agent, "pane_id"), optional(agent, "agent_status")) =>
+            {
+                wait_and_point(optional(agent, "pane_id"), &pointer).map(|()| false)
+            }
+            Some(agent) => point(false, optional(agent, "pane_id"), &pointer).map(|()| true),
             None => Err(format!("No agent is named {name}.").into()),
         };
         report.push(match result {
-            Ok(()) => format!("Pointed {name} at {count} held message(s)."),
+            Ok(true) => format!("Pointed {name} at {count} held message(s)."),
+            Ok(false) => format!(
+                "{name} shows a dialog; its pointer to {count} held message(s) waits until the dialog is gone."
+            ),
             Err(error) => format!("{error} The messages for {name} stay in the {task} mailbox."),
         });
     }
@@ -358,4 +469,22 @@ pub fn read(options: &Options, id: Option<&str>) -> Result<()> {
         println!("No unread messages for {me}.");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::screen_shows_dialog;
+
+    #[test]
+    fn a_dialog_counts_only_at_the_bottom_of_the_screen() {
+        let dialog = "text\n\n Which lane?\n > 1. Light\n   2. Heavy\n\n Enter to select · ↑/↓ to navigate · Esc to cancel\n";
+        assert!(screen_shows_dialog(dialog));
+        let quoted = format!(
+            "The marks are Enter to select and Esc to cancel.\n{}",
+            "line\n".repeat(30)
+        );
+        assert!(!screen_shows_dialog(&quoted));
+        assert!(!screen_shows_dialog(""));
+        assert!(screen_shows_dialog(" Do you want to proceed?\n ❯ 1. Yes\n"));
+    }
 }

@@ -185,6 +185,15 @@ Each `--send` and `--read` deletes messages older than seven days.
 A new team with the same task name starts with an empty mailbox.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
 
+### A pane that shows a dialog
+
+A pointer typed while the target agent shows a question or permission dialog becomes the answer to that dialog.
+So `--send` checks the target first: herdr reports the agent as `blocked`, or the last 20 lines of its screen show a dialog mark such as `Enter to select` or `Do you want to proceed`.
+In that case `--send` stores the message, types nothing, and reports `Stored` and `its pointer waits`.
+A background `herdr-shepherd --point <pane> <pointer>` checks the pane every 5 seconds and types the pointer when the dialog is gone.
+It stops after two hours (`HERDR_SHEPHERD_POINT_WAIT`, in seconds) or when the agent is gone; the message stays readable with `--read`.
+`--resume` checks each recipient in the same way.
+
 ### Hold the mail
 
 A pointer that arrives while you type in an agent pane mixes into your input.

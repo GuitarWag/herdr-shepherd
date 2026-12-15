@@ -242,12 +242,16 @@ impl Board {
                     .map_or("", |(task, _)| task)
                     .to_owned();
                 match crate::mail::deliver(&task, &to, &text, false) {
-                    Ok((id, name, _, held)) => {
+                    Ok((id, name, _, pointer)) => {
                         self.modal = None;
-                        self.notice = if held {
-                            format!("Held {id} for {name}. Press p to resume mail.")
-                        } else {
-                            format!("Sent {id} to {name}.")
+                        self.notice = match pointer {
+                            crate::mail::Pointer::Held => {
+                                format!("Held {id} for {name}. Press p to resume mail.")
+                            }
+                            crate::mail::Pointer::Waits => format!(
+                                "Stored {id} for {name}. {name} shows a dialog; the pointer waits."
+                            ),
+                            crate::mail::Pointer::Typed => format!("Sent {id} to {name}."),
                         };
                         self.stale = true;
                     }
