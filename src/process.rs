@@ -21,18 +21,24 @@ pub fn available(program: &str) -> bool {
 }
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
-    run_child(command, None, timeout)
+    run_child(command, None, timeout, usize::MAX - 1)
 }
 
 pub fn output_with_input(
     command: &mut Command,
     input: Vec<u8>,
     timeout: Duration,
+    limit: usize,
 ) -> Result<Output> {
-    run_child(command, Some(input), timeout)
+    run_child(command, Some(input), timeout, limit)
 }
 
-fn run_child(command: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Output> {
+fn run_child(
+    command: &mut Command,
+    input: Option<Vec<u8>>,
+    timeout: Duration,
+    limit: usize,
+) -> Result<Output> {
     let mut child = command
         .stdin(if input.is_some() {
             Stdio::piped()
@@ -55,9 +61,12 @@ fn run_child(command: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -
         .stderr
         .take()
         .ok_or("The child stderr pipe is missing.")?;
-    let read = |mut stream: Box<dyn Read + Send>| {
+    let read = move |stream: Box<dyn Read + Send>| {
         let mut bytes = Vec::new();
-        stream.read_to_end(&mut bytes).map(|_| bytes)
+        stream
+            .take(limit as u64 + 1)
+            .read_to_end(&mut bytes)
+            .map(|_| bytes)
     };
     let stdout = thread::spawn(move || read(Box::new(stdout)));
     let stderr = thread::spawn(move || read(Box::new(stderr)));
@@ -84,6 +93,9 @@ fn run_child(command: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -
     };
     let stdout = stdout.join().map_err(|_| "The stdout reader failed.")??;
     let stderr = stderr.join().map_err(|_| "The stderr reader failed.")??;
+    if stdout.len() > limit || stderr.len() > limit {
+        return Err("The command output is too large.".into());
+    }
     Ok(Output {
         status: status?,
         stdout,

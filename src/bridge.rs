@@ -19,6 +19,10 @@ const PROTOCOL: u32 = 1;
 /// Keeps one SSH call inside its time limit; each pointer takes 0.5 s.
 const BATCH: usize = 10;
 const MAX_TEXT: usize = 256 * 1024;
+const MAX_NAME: usize = 100;
+const MAX_REFUSED: usize = 100;
+/// JSON can write one byte of text as six.
+const MAX_CALL: usize = BATCH * MAX_TEXT * 8;
 const KEEP_MILLIS: u128 = 7 * 24 * 60 * 60 * 1000;
 /// Receipts must outlive the messages that a sender can repeat.
 const KEEP_RECORDS: Duration = Duration::from_secs(14 * 24 * 60 * 60);
@@ -62,10 +66,38 @@ pub struct Message {
     reason: Option<String>,
 }
 
+/// A code, because text of the other machine must not reach an agent.
+#[derive(Serialize, Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum Refusal {
+    WrongId,
+    InvalidName,
+    InvalidText,
+    NotPermitted,
+    DirectorRule,
+    NoSuchAgent,
+    #[serde(other)]
+    Other,
+}
+
+impl Refusal {
+    fn text(self) -> &'static str {
+        match self {
+            Self::WrongId => "The message ID does not name its machine.",
+            Self::InvalidName => "A name in the message is not valid.",
+            Self::InvalidText => "The message is empty or too long.",
+            Self::NotPermitted => "The hub does not permit mail to this agent.",
+            Self::DirectorRule => "A director sends messages only to bosses and directors.",
+            Self::NoSuchAgent => "No agent with this name runs there.",
+            Self::Other => "The machine refused the message.",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Verdict {
     id: String,
-    refused: Option<String>,
+    refused: Option<Refusal>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -120,10 +152,13 @@ fn machine_name(value: &str) -> Result<()> {
 
 /// An agent name that may cross to another machine.
 pub fn agent_name(value: &str) -> Result<()> {
-    crate::cli::task_name(value).map_err(|_| {
-        "An agent name for another machine accepts letters, digits, dot, dash and underscore."
-            .into()
-    })
+    if value.len() > MAX_NAME || crate::cli::task_name(value).is_err() {
+        return Err(
+            "An agent name for another machine accepts 100 letters, digits, dot, dash or underscore."
+                .into(),
+        );
+    }
+    Ok(())
 }
 
 fn config_path() -> Result<PathBuf> {
@@ -340,32 +375,36 @@ pub fn queue(
 }
 
 /// Check and store a message of another machine. `None` means: try again later.
-fn accept(
-    source: &str,
-    own: &str,
-    message: &Message,
-    allowed: Option<&[String]>,
-) -> Option<Verdict> {
+fn accept(source: &str, message: &Message, allowed: Option<&[String]>) -> Option<Verdict> {
     let id = &message.id;
     // An ID that cannot be a file name cannot get a result.
     mail::message_id(id).ok()?;
-    let verdict = |refused: Option<String>| {
+    if id.len() > MAX_NAME {
+        return None;
+    }
+    let verdict = |refused: Option<Refusal>| {
         Some(Verdict {
             id: id.clone(),
             refused,
         })
     };
     if !id.ends_with(&format!("-{source}")) {
-        return verdict(Some("The message ID does not name its machine.".into()));
+        return verdict(Some(Refusal::WrongId));
     }
     for name in [&message.from, &message.to, &message.task] {
         if agent_name(name).is_err() {
-            return verdict(Some("A name in the message is not valid.".into()));
+            return verdict(Some(Refusal::InvalidName));
         }
     }
-    let text = message.text.trim();
-    if text.is_empty() || text.len() > MAX_TEXT {
-        return verdict(Some("The message is empty or too long.".into()));
+    // Escape sequences could act on the terminal that prints the message.
+    let text: String = message
+        .text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect();
+    let text = text.trim();
+    if text.is_empty() || message.text.len() > MAX_TEXT {
+        return verdict(Some(Refusal::InvalidText));
     }
     let receipt = state().ok()?.join("bridge/seen").join(source).join(id);
     if receipt.exists() {
@@ -374,10 +413,7 @@ fn accept(
     if let Some(allowed) = allowed
         && !allowed.contains(&message.to)
     {
-        return verdict(Some(format!(
-            "{own} does not permit {source} to write to {}.",
-            message.to
-        )));
+        return verdict(Some(Refusal::NotPermitted));
     }
     let from = format!("{}@{source}", message.from);
     match mail::receive(&message.task, &message.to, &from, id, text) {
@@ -386,7 +422,8 @@ fn accept(
             File::create(receipt).ok()?;
             verdict(None)
         }
-        Ok(mail::Received::Refused(reason)) => verdict(Some(reason)),
+        Ok(mail::Received::DirectorRule) => verdict(Some(Refusal::DirectorRule)),
+        Ok(mail::Received::NoSuchAgent) => verdict(Some(Refusal::NoSuchAgent)),
         Err(error) => {
             eprintln!("herdr-shepherd: {id} waits: {error}");
             None
@@ -400,7 +437,7 @@ fn settle(machine: &str, results: &[Verdict]) -> Result<()> {
         if let Some(result) = results.iter().find(|result| result.id == message.id) {
             match &result.refused {
                 None => fs::remove_file(path)?,
-                Some(reason) => fail(machine, &path, message, reason)?,
+                Some(reason) => fail(machine, &path, message, reason.text())?,
             }
         }
     }
@@ -440,7 +477,7 @@ pub fn serve() -> Result<()> {
     }
     let mut input = Vec::new();
     std::io::stdin()
-        .take((BATCH * MAX_TEXT * 8) as u64)
+        .take(MAX_CALL as u64)
         .read_to_end(&mut input)?;
     let request: Request = serde_json::from_slice(&input)?;
     if request.protocol != PROTOCOL {
@@ -467,7 +504,7 @@ pub fn serve() -> Result<()> {
         .messages
         .iter()
         .take(BATCH)
-        .filter_map(|message| accept(&request.hub, &request.machine, message, None))
+        .filter_map(|message| accept(&request.hub, message, None))
         .collect();
     let mine = pending(&request.hub);
     let response = Response {
@@ -506,6 +543,7 @@ fn call(machine: &Machine, request: &Request) -> Result<Response> {
         ]),
         serde_json::to_vec(request)?,
         SSH_LIMIT,
+        MAX_CALL,
     )?;
     if !output.status.success() {
         let detail = one_line(&String::from_utf8_lossy(&output.stderr).replace('\n', " "));
@@ -557,19 +595,11 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
             break;
         }
         for message in response.messages.iter().take(BATCH) {
-            let Some(verdict) = accept(name, hub, message, Some(&allowed)) else {
+            let Some(verdict) = accept(name, message, Some(&allowed)) else {
                 continue;
             };
-            if let Some(reason) = &verdict.refused {
-                let mut refused = message.clone();
-                refused.reason = Some(reason.clone());
-                write_atomic(
-                    &state()?
-                        .join("bridge/refused")
-                        .join(name)
-                        .join(format!("{}.json", verdict.id)),
-                    &refused,
-                )?;
+            if let Some(reason) = verdict.refused {
+                record_refused(name, message, reason)?;
             }
             results.push(verdict);
         }
@@ -578,6 +608,26 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
         }
     }
     Ok(())
+}
+
+/// Keep the headers for --bridge-status. A machine cannot fill the disk.
+fn record_refused(machine: &str, message: &Message, reason: Refusal) -> Result<()> {
+    let folder = state()?.join("bridge/refused").join(machine);
+    if files(&folder, ".json").len() >= MAX_REFUSED {
+        return Ok(());
+    }
+    write_atomic(
+        &folder.join(format!("{}.json", message.id)),
+        &Message {
+            id: message.id.clone(),
+            from: one_line(&message.from),
+            to: one_line(&message.to),
+            task: one_line(&message.task),
+            text: String::new(),
+            created: now(),
+            reason: Some(reason.text().into()),
+        },
+    )
 }
 
 fn status_path(machine: &str) -> Result<PathBuf> {

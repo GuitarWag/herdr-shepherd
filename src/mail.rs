@@ -269,16 +269,17 @@ fn director_rule(from: &str, to: &str) -> Result<()> {
 /// The result for a message of another machine. An error means: try again.
 pub enum Received {
     Stored,
-    Refused(String),
+    DirectorRule,
+    NoSuchAgent,
 }
 
 /// Store and point a message of another machine with its ID.
 pub fn receive(task: &str, name: &str, from: &str, id: &str, text: &str) -> Result<Received> {
-    if let Err(error) = director_rule(from, name) {
-        return Ok(Received::Refused(error.to_string()));
+    if director_rule(from, name).is_err() {
+        return Ok(Received::DirectorRule);
     }
     let Some((pane, status)) = target(&agents()?, name)? else {
-        return Ok(Received::Refused(format!("No agent is named {name}.")));
+        return Ok(Received::NoSuchAgent);
     };
     place(task, name, &pane, &status, from, id, text, false)?;
     Ok(Received::Stored)
