@@ -47,7 +47,7 @@ pub fn clear(task: &str) -> Result<()> {
     Ok(())
 }
 
-fn agents() -> Result<Vec<Value>> {
+pub fn agents() -> Result<Vec<Value>> {
     let response = process::herdr(&["agent", "list"])?;
     response["agents"]
         .as_array()
@@ -126,7 +126,7 @@ fn member(task: &str, to: &str) -> String {
     }
 }
 
-fn message_id(value: &str) -> Result<()> {
+pub fn message_id(value: &str) -> Result<()> {
     if value.is_empty()
         || !value
             .bytes()
@@ -141,6 +141,14 @@ pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
     let (id, name, path, pointer) = deliver(&options.task, to, text, options.dry)?;
     if options.dry {
         println!("Dry run. No message is stored.");
+    } else if let Pointer::Queued(warning) = pointer {
+        println!(
+            "Queued {id} for {name}: {}. The bridge delivers it.",
+            path.display()
+        );
+        if let Some(warning) = warning {
+            println!("Warning: {warning}");
+        }
     } else if pointer == Pointer::Held {
         println!(
             "Held {id} for {name}: {}. Mail is held. {name} gets the message after herdr-shepherd --resume.",
@@ -166,6 +174,8 @@ pub enum Pointer {
     Held,
     /// The pane shows a dialog; a background process types it when the dialog is gone.
     Waits,
+    /// In the outbox for another machine, with a warning for the sender.
+    Queued(Option<String>),
 }
 
 /// Store a message and point the agent at it. Returns the ID, target name, file,
@@ -181,36 +191,124 @@ pub fn deliver(
     if text.is_empty() {
         return Err("The message is empty.".into());
     }
+    if let Some((name, machine)) = to.split_once('@')
+        && crate::bridge::configured()?
+    {
+        let name = member(task, name);
+        let full = format!("{name}@{machine}");
+        if dry {
+            return Ok((String::new(), full, PathBuf::new(), Pointer::Queued(None)));
+        }
+        let from = sender(&agents()?)?;
+        director_rule(&from, &name)?;
+        let (id, path, warning) = crate::bridge::queue(task, &from, &name, machine, text)?;
+        return Ok((id, full, path, Pointer::Queued(warning)));
+    }
     let name = member(task, to);
     let agents = if dry { Vec::new() } else { agents()? };
     let (pane, status) = if dry {
         ("<pane>".to_owned(), String::new())
     } else {
-        let target = agents
-            .iter()
-            .find(|agent| optional(agent, "name") == name)
-            .ok_or_else(|| format!("No agent is named {name}."))?;
-        (
-            string(target, "pane_id")?.to_owned(),
-            optional(target, "agent_status").to_owned(),
-        )
+        target(&agents, &name)?.ok_or_else(|| unknown(&name))?
     };
     let from = if dry { "user".into() } else { sender(&agents)? };
-    let role = |name: &str| crate::view::team_name(name).map(|(_, role)| role.to_owned());
-    if role(&from).as_deref() == Some("director")
-        && !matches!(role(&name).as_deref(), Some("boss" | "director"))
-    {
-        return Err(format!("A director sends messages only to bosses, not to {name}.").into());
+    director_rule(&from, &name)?;
+    let id = format!("m{}-{}", now()?, std::process::id());
+    let (path, pointer) = place(task, &name, &pane, &status, &from, &id, text, dry)?;
+    Ok((id, name, path, pointer))
+}
+
+fn now() -> Result<u128> {
+    Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())
+}
+
+/// The pane and status of a named agent.
+fn target(agents: &[Value], name: &str) -> Result<Option<(String, String)>> {
+    agents
+        .iter()
+        .find(|agent| optional(agent, "name") == name)
+        .map(|agent| {
+            Ok((
+                string(agent, "pane_id")?.to_owned(),
+                optional(agent, "agent_status").to_owned(),
+            ))
+        })
+        .transpose()
+}
+
+fn unknown(name: &str) -> String {
+    let full: Vec<_> = crate::bridge::known()
+        .into_iter()
+        .filter(|(agent, _)| agent == name)
+        .map(|(agent, machine)| format!("{agent}@{machine}"))
+        .collect();
+    if full.is_empty() {
+        format!("No agent is named {name}.")
+    } else {
+        format!(
+            "No agent is named {name} on this machine. Use {}.",
+            full.join(" or ")
+        )
     }
+}
+
+/// Names can end in `@machine`, which is not part of the role.
+fn director_rule(from: &str, to: &str) -> Result<()> {
+    let role = |name: &str| {
+        let local = name.split_once('@').map_or(name, |(local, _)| local);
+        crate::view::team_name(local).map(|(_, role)| role.to_owned())
+    };
+    if role(from).as_deref() == Some("director")
+        && !matches!(role(to).as_deref(), Some("boss" | "director"))
+    {
+        return Err(format!("A director sends messages only to bosses, not to {to}.").into());
+    }
+    Ok(())
+}
+
+/// The result for a message of another machine. An error means: try again.
+pub enum Received {
+    Stored,
+    Refused(String),
+}
+
+/// Store and point a message of another machine with its ID.
+pub fn receive(task: &str, name: &str, from: &str, id: &str, text: &str) -> Result<Received> {
+    if let Err(error) = director_rule(from, name) {
+        return Ok(Received::Refused(error.to_string()));
+    }
+    let Some((pane, status)) = target(&agents()?, name)? else {
+        return Ok(Received::Refused(format!("No agent is named {name}.")));
+    };
+    place(task, name, &pane, &status, from, id, text, false)?;
+    Ok(Received::Stored)
+}
+
+/// Send a notice of the bridge to a local agent.
+pub fn notify(task: &str, name: &str, from: &str, text: &str) -> Result<()> {
+    if let Some((pane, status)) = target(&agents()?, name)? {
+        let id = format!("m{}-{}", now()?, std::process::id());
+        place(task, name, &pane, &status, from, &id, text, false)?;
+    }
+    Ok(())
+}
+
+/// Write the file and type the pointer.
+#[allow(clippy::too_many_arguments)]
+fn place(
+    task: &str,
+    name: &str,
+    pane: &str,
+    status: &str,
+    from: &str,
+    id: &str,
+    text: &str,
+    dry: bool,
+) -> Result<(PathBuf, Pointer)> {
     // The recipient team owns the message, so its --read list shows it.
-    let task = crate::view::team_name(&name)
+    let task = crate::view::team_name(name)
         .map(|(task, _)| task)
         .unwrap_or(task);
-    let id = format!(
-        "m{}-{}",
-        SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis(),
-        std::process::id()
-    );
     // The pointer stays short and plain, so the agent input receives it complete.
     let pointer = format!("Message {id} from {from}. Run: herdr-shepherd {task} --read {id}");
     // Agent names are untrusted; a newline would submit the pointer early.
@@ -219,17 +317,21 @@ pub fn deliver(
     }
     let path = mailbox(task)?.join(format!("{id}.md"));
     if !dry {
-        fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
-        if note_held(task, &name)? {
-            return Ok((id, name, path, Pointer::Held));
+        // A repeated message that the agent read stays read.
+        if path.with_extension("read.md").is_file() {
+            return Ok((path, Pointer::Typed));
         }
-        if dialog_open(&pane, &status) {
-            wait_and_point(&pane, &pointer)?;
-            return Ok((id, name, path, Pointer::Waits));
+        fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
+        if note_held(task, name)? {
+            return Ok((path, Pointer::Held));
+        }
+        if dialog_open(pane, status) {
+            wait_and_point(pane, &pointer)?;
+            return Ok((path, Pointer::Waits));
         }
     }
-    point(dry, &pane, &pointer)?;
-    Ok((id, name, path, Pointer::Typed))
+    point(dry, pane, &pointer)?;
+    Ok((path, Pointer::Typed))
 }
 
 /// Text near the bottom of a pane while an agent shows a question or

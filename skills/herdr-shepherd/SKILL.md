@@ -218,6 +218,21 @@ The mailbox stored the message. Do not send it again.
 The recipient gets a pointer when the user runs `herdr-shepherd --resume`.
 Do not run `--resume` yourself. Continue with other work, or end your turn.
 
+## Agents on another machine
+
+A name with `@`, such as `builder-boss@vm`, is an agent on another machine.
+A message shows its sender as `From: <agent>@<machine>`.
+Send the answer to that full address:
+
+```sh
+herdr-shepherd my-task --send builder-boss@vm --message "Result: ..."
+```
+
+`--send` reports `Queued` for such a message. The bridge delivers it. Do not send it again.
+If the delivery fails, you get a message from `bridge@<machine>` with the reason.
+If a name is unknown, the error can give the full address. Use that address.
+Do not run `--bridge` or `--bridge-serve`. The user runs the bridge.
+
 ## Direct several teams
 
 A director manages several bosses from one pane.

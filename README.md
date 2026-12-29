@@ -102,6 +102,8 @@ Run `herdr-shepherd` in another herdr pane to keep the board open while the team
 | **d** | Start a director. |
 | **q** | Quit the board. |
 
+Agents on two machines, for example a computer and a virtual machine, can also send mail to each other. Run `herdr-shepherd --bridge` on the machine that can reach the other with `ssh`, and send to `NAME@MACHINE`. See [mail between machines](docs/reference.md#send-mail-to-another-machine).
+
 To jump to a pane that an agent names, such as `w15:pG`, run `hs focus w15:pG`. It also accepts an agent name, such as `hs focus auth-w1`.
 
 You can also inspect a team from the CLI:

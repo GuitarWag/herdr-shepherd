@@ -12,6 +12,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
        herdr-shepherd --hold | --resume
+       herdr-shepherd --bridge [--once] | --bridge-status
        herdr-shepherd focus PANE|AGENT
        hs --template NAME [--branch-name BRANCH] [--destination PATH]
   -h, --help                     Show this help.
@@ -21,7 +22,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --under NAME                   Report this boss to the director NAME-director.
   --team                         Show the team across tabs.
   --json                         Use JSON with --team.
-  --send boss|wN|NAME            Store a message and point the agent at it.
+  --send boss|wN|NAME[@MACHINE]  Store a message and point the agent at it.
   --message TEXT                 The message for --send. Default: standard input.
   --read [ID]                    Print a message, or list unread messages for this pane.
   --boss-agent AGENT[:MODEL]     claude, codex, pi or opencode. Default: claude.
@@ -43,6 +44,9 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --hold                         Hold all mail: store messages and type no pointers.
   --resume                       End the hold and point each agent at its held mail.
   focus PANE|AGENT               Show a pane such as w15:pG, or a named agent.
+  --bridge [--once]              On the hub, move mail to and from other machines.
+  --bridge-status                Show each machine, waiting mail and refused mail.
+                                 Config: ~/.config/herdr-shepherd/bridge.yaml.
 
 One --worker-agent applies to all workers. Multiple entries define each worker.
 A model in an agent entry overrides --boss-model, --worker-model, and --model.

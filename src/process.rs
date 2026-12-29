@@ -2,7 +2,7 @@ use crate::Result;
 use serde_json::Value;
 use std::{
     env,
-    io::Read,
+    io::{Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::PathBuf,
     process::{Command, Output, Stdio},
@@ -21,12 +21,32 @@ pub fn available(program: &str) -> bool {
 }
 
 pub fn output(command: &mut Command, timeout: Duration) -> Result<Output> {
+    run_child(command, None, timeout)
+}
+
+pub fn output_with_input(
+    command: &mut Command,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<Output> {
+    run_child(command, Some(input), timeout)
+}
+
+fn run_child(command: &mut Command, input: Option<Vec<u8>>, timeout: Duration) -> Result<Output> {
     let mut child = command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .process_group(0)
         .spawn()?;
+    if let (Some(input), Some(mut stdin)) = (input, child.stdin.take()) {
+        // A thread, so a child that does not read cannot block the time limit.
+        thread::spawn(move || stdin.write_all(&input));
+    }
     let stdout = child
         .stdout
         .take()

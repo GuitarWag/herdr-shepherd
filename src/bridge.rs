@@ -1,0 +1,741 @@
+//! Mail between machines. The hub starts each SSH call; the other machine
+//! only answers. A message stays in an outbox until the receiver confirms it.
+
+use crate::{Result, mail, process};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeMap,
+    env,
+    fs::{self, File, OpenOptions},
+    io::{IsTerminal, Read},
+    os::fd::AsRawFd,
+    path::{Path, PathBuf},
+    process::Command,
+    thread,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+const PROTOCOL: u32 = 1;
+/// Keeps one SSH call inside its time limit; each pointer takes 0.5 s.
+const BATCH: usize = 10;
+const MAX_TEXT: usize = 256 * 1024;
+const KEEP_MILLIS: u128 = 7 * 24 * 60 * 60 * 1000;
+/// Receipts must outlive the messages that a sender can repeat.
+const KEEP_RECORDS: Duration = Duration::from_secs(14 * 24 * 60 * 60);
+const SSH_LIMIT: Duration = Duration::from_secs(20);
+const PAUSE: Duration = Duration::from_secs(3);
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    name: String,
+    machines: BTreeMap<String, Machine>,
+}
+
+#[derive(Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct Machine {
+    ssh: String,
+    may_write_to: Option<Vec<String>>,
+    command: Option<String>,
+}
+
+/// What the hub told this machine.
+#[derive(Serialize, Deserialize)]
+struct Peer {
+    hub: String,
+    machine: String,
+    agents: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct Message {
+    pub id: String,
+    /// Agent names without a machine part. The receiver adds the machine.
+    pub from: String,
+    pub to: String,
+    pub task: String,
+    pub text: String,
+    #[serde(default)]
+    created: u128,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Verdict {
+    id: String,
+    refused: Option<String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Request {
+    protocol: u32,
+    hub: String,
+    machine: String,
+    allowed: Vec<String>,
+    messages: Vec<Message>,
+    results: Vec<Verdict>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Response {
+    protocol: u32,
+    results: Vec<Verdict>,
+    messages: Vec<Message>,
+    waiting: usize,
+    agents: Vec<String>,
+}
+
+#[derive(Serialize, Deserialize, Default)]
+struct Status {
+    contact: u128,
+    error: String,
+    waiting: usize,
+    agents: Vec<String>,
+}
+
+fn state() -> Result<PathBuf> {
+    Ok(process::home()?.join(".local/state/herdr-shepherd"))
+}
+
+fn now() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |time| time.as_millis())
+}
+
+/// Machine names go into paths and message IDs.
+fn machine_name(value: &str) -> Result<()> {
+    if value.is_empty()
+        || value.starts_with('-')
+        || !value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err("A machine name accepts letters, digits and dash.".into());
+    }
+    Ok(())
+}
+
+/// An agent name that may cross to another machine.
+pub fn agent_name(value: &str) -> Result<()> {
+    crate::cli::task_name(value).map_err(|_| {
+        "An agent name for another machine accepts letters, digits, dot, dash and underscore."
+            .into()
+    })
+}
+
+fn config_path() -> Result<PathBuf> {
+    Ok(process::home()?.join(".config/herdr-shepherd/bridge.yaml"))
+}
+
+fn config() -> Result<Option<Config>> {
+    let path = config_path()?;
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(format!("Cannot read {}: {error}", path.display()).into()),
+    };
+    let config: Config = serde_norway::from_str(&text)
+        .map_err(|error| format!("Cannot parse {}: {error}", path.display()))?;
+    machine_name(&config.name)?;
+    for (name, machine) in &config.machines {
+        machine_name(name)?;
+        if *name == config.name {
+            return Err(format!("The machine {name} has the name of the hub.").into());
+        }
+        if machine.ssh.is_empty() || machine.ssh.starts_with('-') {
+            return Err(format!("The SSH target of {name} is empty or starts with a dash.").into());
+        }
+    }
+    Ok(Some(config))
+}
+
+fn peer() -> Option<Peer> {
+    let text = fs::read(state().ok()?.join("bridge/peer.json")).ok()?;
+    let peer: Peer = serde_json::from_slice(&text).ok()?;
+    (machine_name(&peer.hub).is_ok() && machine_name(&peer.machine).is_ok()).then_some(peer)
+}
+
+fn write_atomic(path: &Path, value: &impl Serialize) -> Result<()> {
+    fs::create_dir_all(path.parent().ok_or("The path has no parent.")?)?;
+    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    fs::write(&temporary, serde_json::to_vec(value)?)?;
+    Ok(fs::rename(temporary, path)?)
+}
+
+fn outbox(machine: &str) -> Result<PathBuf> {
+    Ok(state()?.join("outbox").join(machine))
+}
+
+fn files(dir: &Path, suffix: &str) -> Vec<PathBuf> {
+    let mut paths: Vec<_> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.to_string_lossy().ends_with(suffix))
+        .collect();
+    paths.sort();
+    paths
+}
+
+fn load(path: &Path) -> Option<Message> {
+    serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+fn pending(machine: &str) -> Vec<(PathBuf, Message)> {
+    let Ok(dir) = outbox(machine) else {
+        return Vec::new();
+    };
+    files(&dir, ".json")
+        .into_iter()
+        .filter(|path| !path.to_string_lossy().ends_with(".failed.json"))
+        .filter_map(|path| load(&path).map(|message| (path, message)))
+        .collect()
+}
+
+/// Untrusted text that goes into one line.
+fn one_line(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).take(200).collect()
+}
+
+/// Keep the message as failed, and tell its sender.
+fn fail(machine: &str, path: &Path, mut message: Message, reason: &str) -> Result<()> {
+    message.reason = Some(one_line(reason));
+    write_atomic(&path.with_extension("failed.json"), &message)?;
+    fs::remove_file(path)?;
+    let notice = format!(
+        "Your message {} to {}@{machine} was not delivered: {}",
+        message.id,
+        message.to,
+        message.reason.as_deref().unwrap_or("")
+    );
+    // A sender that left gets no mail; --bridge-status still shows it.
+    let _ = mail::notify(
+        &message.task,
+        &message.from,
+        &format!("bridge@{machine}"),
+        &notice,
+    );
+    Ok(())
+}
+
+/// Fail what waited too long, and drop old records.
+fn expire(machine: &str) -> Result<()> {
+    for (path, message) in pending(machine) {
+        if now().saturating_sub(message.created) > KEEP_MILLIS {
+            fail(
+                machine,
+                &path,
+                message,
+                "It was not delivered in seven days.",
+            )?;
+        }
+    }
+    let old = |path: &Path| {
+        path.metadata()
+            .and_then(|data| data.modified())
+            .is_ok_and(|time| time.elapsed().unwrap_or_default() > KEEP_RECORDS)
+    };
+    let state = state()?;
+    for path in files(&outbox(machine)?, ".failed.json")
+        .into_iter()
+        .chain(files(&state.join("bridge/seen").join(machine), ""))
+        .chain(files(&state.join("bridge/refused").join(machine), ".json"))
+    {
+        if old(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+    Ok(())
+}
+
+/// The agents that this machine knows on other machines.
+pub fn known() -> Vec<(String, String)> {
+    let mut known = Vec::new();
+    if let Ok(Some(config)) = config() {
+        for machine in config.machines.keys() {
+            let agents = status_of(machine).agents;
+            known.extend(agents.into_iter().map(|agent| (agent, machine.clone())));
+        }
+    } else if let Some(peer) = peer() {
+        known.extend(
+            peer.agents
+                .into_iter()
+                .map(|agent| (agent, peer.hub.clone())),
+        );
+    }
+    known
+}
+
+/// Whether this machine has a hub or is one.
+pub fn configured() -> Result<bool> {
+    Ok(config()?.is_some() || peer().is_some())
+}
+
+/// Put a message for another machine in its outbox. Returns the ID, the file
+/// and a warning for the sender.
+pub fn queue(
+    task: &str,
+    from: &str,
+    to: &str,
+    machine: &str,
+    text: &str,
+) -> Result<(String, PathBuf, Option<String>)> {
+    machine_name(machine)?;
+    agent_name(to)?;
+    agent_name(from)?;
+    if text.len() > MAX_TEXT {
+        return Err("A message for another machine holds 256 KiB at most.".into());
+    }
+    let mut warning = None;
+    let own = if let Some(config) = config()? {
+        let Some(target) = config.machines.get(machine) else {
+            let names: Vec<_> = config.machines.keys().map(String::as_str).collect();
+            return Err(format!(
+                "No machine is named {machine}. Machines: {}",
+                names.join(", ")
+            )
+            .into());
+        };
+        let allowed = target.may_write_to.as_deref().unwrap_or_default();
+        if from != "user" && !allowed.iter().any(|name| name == from) {
+            warning = Some(format!(
+                "{to}@{machine} cannot answer: {from} is not in may_write_to of {machine}."
+            ));
+        }
+        config.name
+    } else {
+        let peer = peer().ok_or("No bridge contacted this machine. Run the bridge on the hub.")?;
+        if machine != peer.hub {
+            return Err(format!("No machine is named {machine}. The hub is {}.", peer.hub).into());
+        }
+        if !peer.agents.iter().any(|name| name == to) {
+            return Err(format!(
+                "{machine} does not permit mail to {to}. Permitted: {}",
+                peer.agents.join(", ")
+            )
+            .into());
+        }
+        peer.machine
+    };
+    expire(machine)?;
+    let id = format!("m{}-{}-{own}", now(), std::process::id());
+    let path = outbox(machine)?.join(format!("{id}.json"));
+    write_atomic(
+        &path,
+        &Message {
+            id: id.clone(),
+            from: from.into(),
+            to: to.into(),
+            task: task.into(),
+            text: text.into(),
+            created: now(),
+            reason: None,
+        },
+    )?;
+    Ok((id, path, warning))
+}
+
+/// Check and store a message of another machine. `None` means: try again later.
+fn accept(
+    source: &str,
+    own: &str,
+    message: &Message,
+    allowed: Option<&[String]>,
+) -> Option<Verdict> {
+    let id = &message.id;
+    // An ID that cannot be a file name cannot get a result.
+    mail::message_id(id).ok()?;
+    let verdict = |refused: Option<String>| {
+        Some(Verdict {
+            id: id.clone(),
+            refused,
+        })
+    };
+    if !id.ends_with(&format!("-{source}")) {
+        return verdict(Some("The message ID does not name its machine.".into()));
+    }
+    for name in [&message.from, &message.to, &message.task] {
+        if agent_name(name).is_err() {
+            return verdict(Some("A name in the message is not valid.".into()));
+        }
+    }
+    let text = message.text.trim();
+    if text.is_empty() || text.len() > MAX_TEXT {
+        return verdict(Some("The message is empty or too long.".into()));
+    }
+    let receipt = state().ok()?.join("bridge/seen").join(source).join(id);
+    if receipt.exists() {
+        return verdict(None);
+    }
+    if let Some(allowed) = allowed
+        && !allowed.contains(&message.to)
+    {
+        return verdict(Some(format!(
+            "{own} does not permit {source} to write to {}.",
+            message.to
+        )));
+    }
+    let from = format!("{}@{source}", message.from);
+    match mail::receive(&message.task, &message.to, &from, id, text) {
+        Ok(mail::Received::Stored) => {
+            fs::create_dir_all(receipt.parent()?).ok()?;
+            File::create(receipt).ok()?;
+            verdict(None)
+        }
+        Ok(mail::Received::Refused(reason)) => verdict(Some(reason)),
+        Err(error) => {
+            eprintln!("herdr-shepherd: {id} waits: {error}");
+            None
+        }
+    }
+}
+
+/// Remove confirmed messages and fail refused ones.
+fn settle(machine: &str, results: &[Verdict]) -> Result<()> {
+    for (path, message) in pending(machine) {
+        if let Some(result) = results.iter().find(|result| result.id == message.id) {
+            match &result.refused {
+                None => fs::remove_file(path)?,
+                Some(reason) => fail(machine, &path, message, reason)?,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn lock(name: &str) -> Result<Option<File>> {
+    let path = state()?.join("bridge").join(name);
+    fs::create_dir_all(path.parent().ok_or("The lock path has no parent.")?)?;
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    // SAFETY: the descriptor stays open for the call.
+    let locked = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
+    Ok(locked.then_some(file))
+}
+
+fn agent_names() -> Result<Vec<String>> {
+    Ok(mail::agents()?
+        .iter()
+        .map(|agent| crate::optional(agent, "name"))
+        .filter(|name| agent_name(name).is_ok())
+        .map(str::to_owned)
+        .collect())
+}
+
+/// The other end of one SSH call: read a request, write a response.
+pub fn serve() -> Result<()> {
+    // An agent has a pane or types in a terminal; the bridge has neither.
+    if env::var_os("HERDR_PANE_ID").is_some() || std::io::stdin().is_terminal() {
+        return Err("--bridge-serve is only for the bridge of the hub.".into());
+    }
+    if config()?.is_some() {
+        return Err("This machine is a hub. --bridge-serve runs on the other machine.".into());
+    }
+    let mut input = Vec::new();
+    std::io::stdin()
+        .take((BATCH * MAX_TEXT * 8) as u64)
+        .read_to_end(&mut input)?;
+    let request: Request = serde_json::from_slice(&input)?;
+    if request.protocol != PROTOCOL {
+        return Err("The hub runs a different version of herdr-shepherd.".into());
+    }
+    machine_name(&request.hub)?;
+    machine_name(&request.machine)?;
+    let _lock = lock("serve.lock")?.ok_or("Another bridge call still runs.")?;
+    write_atomic(
+        &state()?.join("bridge/peer.json"),
+        &Peer {
+            hub: request.hub.clone(),
+            machine: request.machine.clone(),
+            agents: request
+                .allowed
+                .into_iter()
+                .filter(|name| agent_name(name).is_ok())
+                .collect(),
+        },
+    )?;
+    settle(&request.hub, &request.results)?;
+    expire(&request.hub)?;
+    let results = request
+        .messages
+        .iter()
+        .take(BATCH)
+        .filter_map(|message| accept(&request.hub, &request.machine, message, None))
+        .collect();
+    let mine = pending(&request.hub);
+    let response = Response {
+        protocol: PROTOCOL,
+        results,
+        waiting: mine.len(),
+        messages: mine
+            .into_iter()
+            .take(BATCH)
+            .map(|(_, message)| message)
+            .collect(),
+        agents: agent_names().unwrap_or_default(),
+    };
+    println!("{}", serde_json::to_string(&response)?);
+    Ok(())
+}
+
+fn call(machine: &Machine, request: &Request) -> Result<Response> {
+    let program = machine
+        .command
+        .as_deref()
+        .map_or_else(|| "herdr-shepherd".to_owned(), process::quote);
+    // A non-interactive SSH shell can have a short PATH.
+    let remote = format!(
+        "PATH=\"$PATH:$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin\" {program} --bridge-serve"
+    );
+    let output = process::output_with_input(
+        Command::new("ssh").args([
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=5",
+            "--",
+            &machine.ssh,
+            &remote,
+        ]),
+        serde_json::to_vec(request)?,
+        SSH_LIMIT,
+    )?;
+    if !output.status.success() {
+        let detail = one_line(&String::from_utf8_lossy(&output.stderr).replace('\n', " "));
+        // An empty error text means success in the status file.
+        return Err(format!("ssh failed with {}. {detail}", output.status).into());
+    }
+    let response: Response = serde_json::from_slice(&output.stdout)
+        .map_err(|_| "The answer of the machine is not valid.")?;
+    if response.protocol != PROTOCOL {
+        return Err("The machine runs a different version of herdr-shepherd.".into());
+    }
+    Ok(response)
+}
+
+/// Move mail in both directions. A second call confirms what the first fetched.
+fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result<()> {
+    let allowed = machine.may_write_to.clone().unwrap_or_default();
+    expire(name)?;
+    let mut results = Vec::new();
+    for round in 0..2 {
+        let request = Request {
+            protocol: PROTOCOL,
+            hub: hub.into(),
+            machine: name.into(),
+            allowed: allowed.clone(),
+            // The second call only confirms.
+            messages: if round == 0 {
+                pending(name)
+                    .into_iter()
+                    .take(BATCH)
+                    .map(|(_, message)| message)
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            results,
+        };
+        let response = call(machine, &request)?;
+        status.contact = now();
+        status.waiting = response.waiting;
+        status.agents = response
+            .agents
+            .into_iter()
+            .filter(|agent| agent_name(agent).is_ok())
+            .collect();
+        settle(name, &response.results)?;
+        results = Vec::new();
+        if round == 1 {
+            break;
+        }
+        for message in response.messages.iter().take(BATCH) {
+            let Some(verdict) = accept(name, hub, message, Some(&allowed)) else {
+                continue;
+            };
+            if let Some(reason) = &verdict.refused {
+                let mut refused = message.clone();
+                refused.reason = Some(reason.clone());
+                write_atomic(
+                    &state()?
+                        .join("bridge/refused")
+                        .join(name)
+                        .join(format!("{}.json", verdict.id)),
+                    &refused,
+                )?;
+            }
+            results.push(verdict);
+        }
+        if results.is_empty() {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn status_path(machine: &str) -> Result<PathBuf> {
+    Ok(state()?.join(format!("bridge/status/{machine}.json")))
+}
+
+fn status_of(machine: &str) -> Status {
+    status_path(machine)
+        .ok()
+        .and_then(|path| fs::read(path).ok())
+        .and_then(|text| serde_json::from_slice(&text).ok())
+        .unwrap_or_default()
+}
+
+/// One pass for one machine. Records the result and returns the error.
+fn visit(hub: &str, name: &str, machine: &Machine) -> String {
+    let mut status = status_of(name);
+    let before = status.error.clone();
+    status.error = pass(hub, name, machine, &mut status)
+        .err()
+        .map(|error| one_line(&error.to_string()))
+        .unwrap_or_default();
+    if status.error != before {
+        match status.error.as_str() {
+            "" => println!("{name}: connected again."),
+            error => println!("{name}: {error}"),
+        }
+    }
+    if let Err(error) = status_path(name).and_then(|path| write_atomic(&path, &status)) {
+        eprintln!("herdr-shepherd: {error}");
+    }
+    status.error
+}
+
+pub fn run(once: bool) -> Result<()> {
+    let config = config()?.ok_or_else(|| {
+        format!(
+            "The bridge needs {}.",
+            config_path().unwrap_or_default().display()
+        )
+    })?;
+    let _lock = lock("lock")?.ok_or("A bridge already runs.")?;
+    if !once {
+        println!(
+            "The bridge runs for {}. Ctrl+C stops it.",
+            config
+                .machines
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    // One thread per machine, so a silent machine delays no other.
+    let failed = thread::scope(|scope| {
+        let threads: Vec<_> = config
+            .machines
+            .iter()
+            .map(|(name, machine)| {
+                let hub = &config.name;
+                scope.spawn(move || {
+                    loop {
+                        let error = visit(hub, name, machine);
+                        if once {
+                            return !error.is_empty();
+                        }
+                        thread::sleep(PAUSE);
+                    }
+                })
+            })
+            .collect();
+        threads
+            .into_iter()
+            .filter_map(|thread| thread.join().ok())
+            .filter(|failed| *failed)
+            .count()
+    });
+    if failed > 0 {
+        return Err(format!("{failed} machine(s) did not answer correctly.").into());
+    }
+    Ok(())
+}
+
+fn ago(time: u128) -> String {
+    if time == 0 {
+        return "never".into();
+    }
+    let seconds = now().saturating_sub(time) / 1000;
+    match seconds {
+        0..120 => format!("{seconds} s ago"),
+        120..7200 => format!("{} min ago", seconds / 60),
+        _ => format!("{} h ago", seconds / 3600),
+    }
+}
+
+fn refusals(machine: &str) -> Result<()> {
+    let state = state()?;
+    let out = files(&outbox(machine)?, ".failed.json")
+        .into_iter()
+        .map(|path| ("to", path));
+    let into = files(&state.join("bridge/refused").join(machine), ".json")
+        .into_iter()
+        .map(|path| ("from", path));
+    for (direction, path) in out.chain(into) {
+        if let Some(message) = load(&path) {
+            println!(
+                "  refused {direction} {machine}: {} {} -> {}: {}",
+                one_line(&message.id),
+                one_line(&message.from),
+                one_line(&message.to),
+                one_line(message.reason.as_deref().unwrap_or(""))
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn status() -> Result<()> {
+    if let Some(config) = config()? {
+        let stopped = lock("lock")?.is_some();
+        println!(
+            "The bridge {}.",
+            if stopped { "does not run" } else { "runs" }
+        );
+        for name in config.machines.keys() {
+            expire(name)?;
+            let status = status_of(name);
+            let reach = match status.error.as_str() {
+                "" if status.contact > 0 => "reachable".to_owned(),
+                "" => "not contacted".to_owned(),
+                error => format!("unreachable: {error}"),
+            };
+            println!(
+                "{name}: {reach}. Last contact: {}. Waiting: {} to {name}, {} from {name}.",
+                ago(status.contact),
+                pending(name).len(),
+                status.waiting
+            );
+            refusals(name)?;
+        }
+    } else if let Some(peer) = peer() {
+        expire(&peer.hub)?;
+        let contact = state()?
+            .join("bridge/peer.json")
+            .metadata()?
+            .modified()?
+            .duration_since(UNIX_EPOCH)?
+            .as_millis();
+        println!(
+            "{}: hub. Last contact: {}. Waiting: {} to {}.",
+            peer.hub,
+            ago(contact),
+            pending(&peer.hub).len(),
+            peer.hub
+        );
+        refusals(&peer.hub)?;
+    } else {
+        println!("No bridge is configured.");
+    }
+    Ok(())
+}

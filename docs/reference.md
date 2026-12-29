@@ -210,6 +210,78 @@ While the hold is on, `--send` stores each message and types no pointer, and it 
 The hold also stops the messages between agents, so the team waits until you resume.
 The hold is the file `~/.local/state/herdr-shepherd/hold`. Other tools can check that the file exists before they type into a pane.
 
+## Send mail to another machine
+
+A bridge moves mail between agents on two or more machines.
+One machine is the hub. The hub reaches each other machine with `ssh`.
+The other machine never connects to the hub, and herdr-shepherd opens no port.
+Install the same herdr-shepherd version on each machine.
+
+Write `~/.config/herdr-shepherd/bridge.yaml` on the hub only:
+
+```yaml
+name: mac
+machines:
+  vm:
+    ssh: agent-vm
+    may_write_to: [builder-boss]
+    # command: /opt/tools/herdr-shepherd
+```
+
+| Key | Meaning |
+| --- | --- |
+| `name` | The machine name of the hub. |
+| `ssh` | The SSH target of the machine. It does not start with `-`. |
+| `may_write_to` | The hub agents that the machine may write to. An empty or missing list permits none. |
+| `command` | The herdr-shepherd path on the machine, when it is not on `PATH`, in `~/.local/bin` or in `~/.cargo/bin`. |
+
+Machine names use letters, digits and dash.
+The hub may write to every agent on a machine.
+
+```sh
+herdr-shepherd --bridge           # in the foreground, one pass each 3 seconds
+herdr-shepherd --bridge --once    # one pass, then exit
+herdr-shepherd --bridge-status    # contact, waiting mail and refused mail
+```
+
+Restart the bridge after you change the config.
+The bridge runs `ssh` with `BatchMode=yes`, so the key must work with no prompt.
+A key that asks for a touch or a password for each use stops the bridge.
+
+Send to `NAME@MACHINE`:
+
+```sh
+herdr-shepherd my-task --send builder-boss@vm --message "Run the tests."
+```
+
+The recipient sees `From: <agent>@<machine>`, and sends the answer to that address.
+The hub sets the machine part of each sender, and checks `may_write_to`.
+A director writes only to bosses and directors, also on another machine.
+On a machine other than the hub, `--send` fails at once for a hub agent that is not permitted.
+That list arrives with the first pass of the bridge.
+
+`--send` reports `Queued`. The message stays in the outbox until the other machine confirms that it stored it.
+The same message gives one file and one pointer, also when the bridge sends it again.
+A crash between the pointer and its receipt can give a second pointer for the same file.
+When the other machine refuses a message, the sender gets mail from `bridge@<machine>`.
+The same occurs when a message is not delivered in seven days.
+`--hold` on the recipient's machine holds the pointer, as for local mail.
+A new team with the same task name does not clear the outbox, so it can get a late answer for the old team.
+
+An agent name that crosses machines uses letters, digits, dot, dash and underscore.
+One message holds 256 KiB at most.
+Each machine has one hub, and the bridge uses the default herdr session.
+
+The state is in `~/.local/state/herdr-shepherd/`:
+
+| Path | Content |
+| --- | --- |
+| `outbox/<machine>/` | Waiting messages, and `.failed.json` files with the reason. |
+| `bridge/seen/<machine>/` | Receipts that stop duplicates. |
+| `bridge/refused/<machine>/` | Messages that the hub refused. |
+| `bridge/status/<machine>.json` | Last contact and last error, on the hub. |
+| `bridge/peer.json` | The hub name and the permitted agents, on the other machine. |
+
 ## Direct several teams
 
 A director manages several bosses from one pane.

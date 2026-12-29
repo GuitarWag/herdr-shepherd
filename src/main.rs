@@ -1,4 +1,5 @@
 mod board;
+mod bridge;
 mod cli;
 mod compose;
 mod install;
@@ -108,6 +109,14 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         };
         println!("{report}");
         return Ok(());
+    }
+    match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--bridge"] => return bridge::run(false),
+        ["--bridge", "--once"] => return bridge::run(true),
+        ["--bridge-status"] => return bridge::status(),
+        // Internal: the other end of one SSH call.
+        ["--bridge-serve"] => return bridge::serve(),
+        _ => {}
     }
     // Internal: the background step of a pointer that waits for a dialog to close.
     if let [command, pane, pointer] = args

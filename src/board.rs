@@ -252,6 +252,7 @@ impl Board {
                                 "Stored {id} for {name}. {name} shows a dialog; the pointer waits."
                             ),
                             crate::mail::Pointer::Typed => format!("Sent {id} to {name}."),
+                            crate::mail::Pointer::Queued(_) => format!("Queued {id} for {name}."),
                         };
                         self.stale = true;
                     }

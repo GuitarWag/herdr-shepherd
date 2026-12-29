@@ -1745,6 +1745,312 @@ fn focus_shows_an_agent_or_the_tab_of_a_pane() {
     assert!(stderr(&result).contains("No herdr agent or pane is named missing."));
 }
 
+/// A hub `mac` with the agent `lead-boss`, a machine `vm` with `builder-boss`,
+/// and a fake ssh that runs the remote command in the home of the machine.
+fn bridged() -> (Fixture, Fixture) {
+    let mut hub = Fixture::new();
+    let mut vm = Fixture::new();
+    for (machine, name) in [(&mut hub, "lead-boss"), (&mut vm, "builder-boss")] {
+        machine.save_agents(&json!([
+            {"name": name, "pane_id": name, "agent": "claude", "agent_status": "idle"},
+            {"name": "other-w1", "pane_id": "other-w1", "agent": "claude", "agent_status": "idle"},
+        ]));
+        machine.env.remove("HERDR_PANE_ID");
+    }
+    let commands = vm.home.join(".local/bin");
+    fs::create_dir_all(&commands).unwrap();
+    symlink(
+        vm.package.join("bin/herdr-shepherd"),
+        commands.join("herdr-shepherd"),
+    )
+    .unwrap();
+    let variables: String = vm
+        .env
+        .iter()
+        .map(|(key, value)| format!("{key}='{value}' "))
+        .collect();
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> '{root}/ssh.log'
+[ -e '{root}/down' ] && {{ echo 'connect to host: timed out' >&2; exit 255; }}
+if [ -e '{root}/once' ]; then
+    [ -e '{root}/used' ] && exit 255
+    : > '{root}/used'
+fi
+for command; do :; done
+if [ -e '{root}/lost' ]; then
+    /usr/bin/env -i {variables}/bin/sh -c "$command" >/dev/null
+    exit 255
+fi
+exec /usr/bin/env -i {variables}/bin/sh -c "$command"
+"#,
+        root = hub.root.display()
+    );
+    let ssh = hub.bin.join("ssh");
+    fs::write(&ssh, script).unwrap();
+    fs::set_permissions(&ssh, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    bridge_config(&hub, "[lead-boss]");
+    (hub, vm)
+}
+
+fn bridge_config(hub: &Fixture, allowed: &str) {
+    let folder = hub.home.join(".config/herdr-shepherd");
+    fs::create_dir_all(&folder).unwrap();
+    fs::write(
+        folder.join("bridge.yaml"),
+        format!("name: mac\nmachines:\n  vm:\n    ssh: test-vm\n    may_write_to: {allowed}\n"),
+    )
+    .unwrap();
+}
+
+/// Send as the agent in `pane`.
+fn send_as(machine: &mut Fixture, pane: &str, to: &str, text: &str) -> std::process::Output {
+    machine.env.insert("HERDR_PANE_ID".into(), pane.into());
+    let result = machine.run(&["work", "--send", to, "--message", text]);
+    machine.env.remove("HERDR_PANE_ID");
+    result
+}
+
+fn pointers(machine: &Fixture) -> Vec<String> {
+    machine
+        .calls()
+        .into_iter()
+        .filter(|call| call[..2] == ["pane", "send-text"])
+        .map(|call| call[3].clone())
+        .collect()
+}
+
+fn state_files(machine: &Fixture, folder: &str) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(
+        machine
+            .home
+            .join(".local/state/herdr-shepherd")
+            .join(folder),
+    )
+    .into_iter()
+    .flatten()
+    .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+    .collect();
+    names.sort();
+    names
+}
+
+fn bridge_delivers_both_ways_and_the_from_address_answers() {
+    let (mut hub, mut vm) = bridged();
+    // Before the first contact, the machine knows no hub.
+    status(
+        &send_as(&mut vm, "builder-boss", "lead-boss@mac", "early"),
+        2,
+    );
+    let sent = send_as(
+        &mut hub,
+        "lead-boss",
+        "builder-boss@vm",
+        "do the build\n$HOME 'x'",
+    );
+    status(&sent, 0);
+    assert!(stdout(&sent).contains("Queued m"), "{}", stdout(&sent));
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(state_files(&hub, "outbox/vm"), Vec::<String>::new());
+    let pointer = pointers(&vm).pop().unwrap();
+    assert!(pointer.contains("from lead-boss@mac."), "{pointer}");
+    let id = pointer.rsplit(' ').next().unwrap();
+    assert!(id.ends_with("-mac"));
+    let read = vm.run(&["builder", "--read", id]);
+    assert!(stdout(&read).starts_with("From: lead-boss@mac\nTo: builder-boss\n"));
+    assert!(stdout(&read).contains("$HOME 'x'"));
+    let ssh = fs::read_to_string(hub.root.join("ssh.log")).unwrap();
+    assert!(ssh.contains("-o BatchMode=yes -o ConnectTimeout=5 -- test-vm"));
+    assert!(!ssh.contains("do the build"));
+
+    status(
+        &send_as(&mut vm, "builder-boss", "lead-boss@mac", "done"),
+        0,
+    );
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(state_files(&vm, "outbox/mac"), Vec::<String>::new());
+    let pointer = pointers(&hub).pop().unwrap();
+    assert!(pointer.contains("from builder-boss@vm."), "{pointer}");
+
+    // A wrong name fails at once on both machines, with the full address.
+    let wrong = send_as(&mut vm, "builder-boss", "other-w1@mac", "x");
+    status(&wrong, 2);
+    assert!(stderr(&wrong).contains("does not permit mail to other-w1"));
+    let local = send_as(&mut vm, "builder-boss", "lead-boss", "x");
+    assert!(
+        stderr(&local).contains("Use lead-boss@mac."),
+        "{}",
+        stderr(&local)
+    );
+    let local = send_as(&mut hub, "lead-boss", "builder-boss", "x");
+    assert!(
+        stderr(&local).contains("Use builder-boss@vm."),
+        "{}",
+        stderr(&local)
+    );
+}
+
+fn bridge_repeats_after_a_lost_confirmation_without_a_duplicate() {
+    let (mut hub, mut vm) = bridged();
+    status(
+        &send_as(&mut hub, "lead-boss", "builder-boss@vm", "once"),
+        0,
+    );
+    fs::write(hub.root.join("lost"), "").unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 2);
+    assert_eq!(state_files(&hub, "outbox/vm").len(), 1);
+    assert_eq!(pointers(&vm).len(), 1);
+    fs::remove_file(hub.root.join("lost")).unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(state_files(&hub, "outbox/vm"), Vec::<String>::new());
+    assert_eq!(pointers(&vm).len(), 1);
+    assert_eq!(state_files(&vm, "mail/builder").len(), 1);
+
+    // The other direction: the second call, which confirms, is lost.
+    status(
+        &send_as(&mut vm, "builder-boss", "lead-boss@mac", "back"),
+        0,
+    );
+    fs::write(hub.root.join("once"), "").unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 2);
+    assert_eq!(state_files(&vm, "outbox/mac").len(), 1);
+    fs::remove_file(hub.root.join("once")).unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(state_files(&vm, "outbox/mac"), Vec::<String>::new());
+    assert_eq!(pointers(&hub).len(), 1);
+    assert_eq!(state_files(&hub, "mail/lead").len(), 1);
+}
+
+fn bridge_keeps_mail_while_a_machine_is_off() {
+    let (mut hub, vm) = bridged();
+    fs::write(hub.root.join("down"), "").unwrap();
+    status(
+        &send_as(&mut hub, "lead-boss", "builder-boss@vm", "later"),
+        0,
+    );
+    status(&hub.run(&["--bridge", "--once"]), 2);
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(
+        report.contains("vm: unreachable: ssh failed") && report.contains("connect to host"),
+        "{report}"
+    );
+    assert!(report.contains("Waiting: 1 to vm"), "{report}");
+    fs::remove_file(hub.root.join("down")).unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(pointers(&vm).len(), 1);
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(report.contains("vm: reachable"), "{report}");
+    assert!(report.contains("Waiting: 0 to vm"), "{report}");
+}
+
+fn bridge_tells_the_sender_about_refused_and_expired_mail() {
+    let (mut hub, mut vm) = bridged();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    // No such agent on the other machine.
+    status(&send_as(&mut hub, "lead-boss", "gone-w1@vm", "x"), 0);
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let notice = pointers(&hub).pop().unwrap();
+    assert!(notice.contains("from bridge@vm."), "{notice}");
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(report.contains("No agent is named gone-w1."), "{report}");
+    // The hub removes a permission while the message waits.
+    status(&send_as(&mut vm, "builder-boss", "lead-boss@mac", "x"), 0);
+    bridge_config(&hub, "[]");
+    hub.clear_calls();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert!(pointers(&hub).is_empty());
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let notice = pointers(&vm).pop().unwrap();
+    assert!(notice.contains("from bridge@mac."), "{notice}");
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(
+        report.contains("does not permit vm to write to lead-boss"),
+        "{report}"
+    );
+    // Seven days without delivery.
+    fs::write(hub.root.join("down"), "").unwrap();
+    status(&send_as(&mut hub, "lead-boss", "builder-boss@vm", "old"), 0);
+    let folder = hub.home.join(".local/state/herdr-shepherd/outbox/vm");
+    let file = folder.join(
+        state_files(&hub, "outbox/vm")
+            .into_iter()
+            .find(|name| !name.ends_with(".failed.json"))
+            .unwrap(),
+    );
+    let mut message = read_json(&file);
+    message["created"] = json!(1);
+    write_json(&file, &message);
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(report.contains("not delivered in seven days"), "{report}");
+    assert!(!file.exists());
+    assert!(pointers(&hub).pop().unwrap().contains("from bridge@vm."));
+}
+
+fn bridge_rejects_false_senders_and_unsafe_fields() {
+    let (hub, vm) = bridged();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let folder = vm.home.join(".local/state/herdr-shepherd/outbox/mac");
+    fs::create_dir_all(&folder).unwrap();
+    let forge = |id: &str, from: &str, to: &str, task: &str| {
+        write_json(
+            folder.join(format!("{id}.json")),
+            &json!({"id": id, "from": from, "to": to, "task": task, "text": "forged",
+                "created": u64::MAX}),
+        );
+    };
+    forge("m1-1-vm", "lead-boss@mac", "lead-boss", "lead");
+    forge("m1-2-vm", "x\nTo: lead-boss", "lead-boss", "lead");
+    forge("m1-3-vm", "builder-boss", "lead-boss\nx", "lead");
+    forge("m1-4-vm", "builder-boss", "lead-boss", "../x");
+    forge("m1-5-mac", "builder-boss", "lead-boss", "lead");
+    forge("m1-6-vm", "builder-boss", "other-w1", "other");
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert!(pointers(&hub).is_empty(), "{:?}", pointers(&hub));
+    assert!(state_files(&hub, "mail/lead").is_empty());
+    assert_eq!(state_files(&hub, "bridge/refused/vm").len(), 6);
+    // A claimed hub name still carries the machine that the hub sets.
+    forge("m1-7-vm", "lead-boss", "lead-boss", "lead");
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert!(pointers(&hub)[0].contains("from lead-boss@vm."));
+}
+
+fn bridge_keeps_the_director_rule_and_guards_its_entry() {
+    let (mut hub, mut vm) = bridged();
+    hub.save_agents(&json!([
+        {"name": "org-director", "pane_id": "org", "agent": "claude", "agent_status": "idle"},
+    ]));
+    let refused = send_as(&mut hub, "org", "other-w1@vm", "x");
+    status(&refused, 2);
+    assert!(stderr(&refused).contains("only to bosses"));
+    status(&send_as(&mut hub, "org", "builder-boss@vm", "x"), 0);
+    vm.env.insert("HERDR_PANE_ID".into(), "builder-boss".into());
+    let by_agent = vm.input(&["--bridge-serve"], "{}");
+    status(&by_agent, 2);
+    assert!(stderr(&by_agent).contains("only for the bridge"));
+    let on_hub = hub.input(&["--bridge-serve"], "{}");
+    assert!(stderr(&on_hub).contains("This machine is a hub."));
+    let config = hub.home.join(".config/herdr-shepherd/bridge.yaml");
+    fs::write(
+        &config,
+        "name: mac\nmachines:\n  vm:\n    ssh: -oProxyCommand=x\n",
+    )
+    .unwrap();
+    let unsafe_target = hub.run(&["--bridge", "--once"]);
+    status(&unsafe_target, 2);
+    assert!(stderr(&unsafe_target).contains("starts with a dash"));
+}
+
+fn mail_without_a_bridge_config_works_as_before() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let result = f.run(&["--send", "w1@vm", "--message", "x"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("No agent is named w1@vm."));
+    status(&f.run(&["--send", "w1", "--message", "x"]), 0);
+    assert!(stdout(&f.run(&["--bridge-status"])).contains("No bridge is configured."));
+    status(&f.run(&["--bridge", "--once"]), 2);
+}
+
 fn director_manages_bosses_and_not_workers() {
     let mut f = Fixture::new();
     status(&f.run(&["org", "--director", "--boss-agent", "codex"]), 0);
@@ -1899,6 +2205,13 @@ fn main() {
         stale_pane_id_resolves_the_sender_from_the_process_tree,
         hold_stores_mail_and_resume_points_each_recipient_once,
         focus_shows_an_agent_or_the_tab_of_a_pane,
+        bridge_delivers_both_ways_and_the_from_address_answers,
+        bridge_repeats_after_a_lost_confirmation_without_a_duplicate,
+        bridge_keeps_mail_while_a_machine_is_off,
+        bridge_tells_the_sender_about_refused_and_expired_mail,
+        bridge_rejects_false_senders_and_unsafe_fields,
+        bridge_keeps_the_director_rule_and_guards_its_entry,
+        mail_without_a_bridge_config_works_as_before,
         add_worker_starts_selected_agent_in_the_current_terminal,
         add_worker_accepts_an_entry_model_from_a_shell_pane,
         add_worker_starts_claude_by_default,
