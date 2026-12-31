@@ -2095,6 +2095,51 @@ fn mail_without_a_bridge_config_works_as_before() {
     status(&f.run(&["--bridge", "--once"]), 2);
 }
 
+fn a_task_with_a_live_agent_starts_no_team() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let mut agents = f.agents();
+    for left in ["test-boss", "test-w1"] {
+        let result = f.run(&["test"]);
+        status(&result, 2);
+        for expected in [left, "--send", "--team", "--add-worker"] {
+            assert!(stderr(&result).contains(expected), "{}", stderr(&result));
+        }
+        assert!(f.mutations().is_empty());
+        // The boss is gone, and its worker still lives.
+        agents.as_array_mut().unwrap().remove(0);
+        f.save_agents(&agents);
+    }
+    status(&f.run(&["test", "--workers", "0"]), 0);
+}
+
+fn piped_text_without_send_starts_no_team() {
+    let f = Fixture::new();
+    for args in [vec!["other"], vec!["other", "--workers", "2"]] {
+        let result = f.input(&args, "\n Please read src/auth.rs.\n");
+        status(&result, 2);
+        assert!(stderr(&result).contains("herdr-shepherd other --send NAME"));
+        assert!(f.calls().is_empty());
+    }
+    status(&f.input(&["other", "--workers", "0"], " \n"), 0);
+}
+
+fn an_open_and_silent_input_still_starts_a_team() {
+    let f = Fixture::new();
+    let mut command = f.command(
+        f.package.join("bin/herdr-shepherd"),
+        &["quiet", "--workers", "0"],
+    );
+    let mut child = command
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let open = child.stdin.take();
+    assert!(child.wait().unwrap().success());
+    drop(open);
+}
+
 fn director_manages_bosses_and_not_workers() {
     let mut f = Fixture::new();
     status(&f.run(&["org", "--director", "--boss-agent", "codex"]), 0);
@@ -2269,6 +2314,9 @@ fn main() {
         omitted_task_uses_the_boss_in_the_current_folder,
         send_stores_the_message_and_types_a_short_pointer,
         pointer_waits_while_the_recipient_shows_a_dialog,
+        a_task_with_a_live_agent_starts_no_team,
+        piped_text_without_send_starts_no_team,
+        an_open_and_silent_input_still_starts_a_team,
         director_manages_bosses_and_not_workers,
         modes_reject_incompatible_options,
         simultaneous_joins_allocate_distinct_worker_numbers,

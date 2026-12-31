@@ -143,7 +143,17 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         match options.operation {
             cli::Operation::Team => view::show(Some(&options.task), options.json),
             cli::Operation::Join => join::run(&options),
-            cli::Operation::Create => cli::create(&options),
+            cli::Operation::Create => {
+                if process::piped_text() {
+                    return Err(format!(
+                        "Standard input has text, but a new team takes none. No team started. \
+                         To send the text, run: herdr-shepherd {} --send NAME",
+                        options.task
+                    )
+                    .into());
+                }
+                cli::create(&options)
+            }
             cli::Operation::Send => {
                 let text = match &options.message {
                     Some(text) => text.clone(),

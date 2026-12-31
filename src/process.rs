@@ -103,6 +103,37 @@ fn run_child(
     })
 }
 
+/// Whether standard input is not a terminal and has text.
+/// shortcut: waits 1 s for the first text, raise it for slower writers.
+pub fn piped_text() -> bool {
+    use std::{io::IsTerminal, os::fd::AsRawFd};
+    let input = std::io::stdin();
+    if input.is_terminal() {
+        return false;
+    }
+    let mut input = input.lock();
+    let deadline = Instant::now() + Duration::from_secs(1);
+    // A caller can keep the pipe open with no text, so a plain read could block.
+    loop {
+        let mut ready = libc::pollfd {
+            fd: input.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        // SAFETY: the pointer is valid for one entry during the call.
+        if unsafe { libc::poll(&mut ready, 1, left.as_millis() as i32) } <= 0 {
+            return false;
+        }
+        let mut bytes = [0; 1024];
+        match input.read(&mut bytes) {
+            Ok(0) | Err(_) => return false,
+            Ok(count) if !bytes[..count].iter().all(u8::is_ascii_whitespace) => return true,
+            Ok(_) => {}
+        }
+    }
+}
+
 pub fn herdr(args: &[&str]) -> Result<Value> {
     let response = output(Command::new("herdr").args(args), Duration::from_secs(10))
         .map_err(|error| format!("Check that the herdr server is running. {error}"))?;

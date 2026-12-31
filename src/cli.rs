@@ -56,6 +56,7 @@ An explicit worker count must match a list with multiple entries.
 --team, --add-worker, --send and --read infer the task from the boss in the current folder.
 Messages live in ~/.local/state/herdr-shepherd/mail/<task>/ for seven days.
 A new team with the same task name starts with an empty mailbox.
+A task with a live agent, or text on standard input without --send, starts no team.
 --director uses --boss-agent and --boss-model and rejects worker options.
 Running agents cannot change their model, folder, or agent type when they join.
 Claude defaults: fable for the boss, opus for workers.
@@ -612,18 +613,21 @@ pub fn create(options: &Options) -> Result<()> {
         }
         // Every team of one task shares a mailbox, and launch clears it.
         let agents = process::herdr(&["agent", "list"])?;
-        for role in ["boss", "director"] {
-            let other = format!("{}-{role}", options.task);
-            if agents["agents"]
-                .as_array()
-                .is_some_and(|agents| agents.iter().any(|agent| agent["name"] == other))
-            {
-                return Err(format!(
-                    "{other} already uses the task {}. Choose another task name.",
-                    options.task
-                )
-                .into());
-            }
+        let live = agents["agents"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|agent| crate::optional(agent, "name"))
+            .find(|name| {
+                crate::view::team_name(name).is_some_and(|(task, _)| task == options.task)
+            });
+        if let Some(other) = live {
+            return Err(format!(
+                "{other} already uses the task {task}. Choose another task name, or use the \
+                 live team: herdr-shepherd {task} --send NAME, --team or --add-worker.",
+                task = options.task
+            )
+            .into());
         }
     }
     if let Some(worktree) = &options.worktree {

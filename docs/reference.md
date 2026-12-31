@@ -106,6 +106,10 @@ The boss receives the name `my-task-boss` and waits for your task.
 Workers receive names such as `my-task-w1` and wait for the boss.
 Each agent receives its role and the path to the skill.
 Keep task names unique on the herdr server.
+The command starts no team, and exits with code 2, in these cases:
+
+- An agent of the task is live, also when only a worker is left.
+- Standard input has text. Use `--send` to send text. `--interactive` still reads piped answers.
 
 ## Default agents and models
 

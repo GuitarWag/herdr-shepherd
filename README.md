@@ -59,7 +59,7 @@ herdr-shepherd auth --cwd /path/to/project \
   --boss-agent codex --worker-agent claude --worker-agent codex
 ```
 
-This creates `auth-boss`, `auth-w1`, and `auth-w2`. Add `--dry-run` to preview a launch. The agent types are `claude`, `codex`, `pi`, and `opencode`. Both roles default to Claude Code; the default worker count is three.
+This creates `auth-boss`, `auth-w1`, and `auth-w2`. The command refuses a task name that a live agent uses, and it refuses text on standard input, which belongs to `--send`. Add `--dry-run` to preview a launch. The agent types are `claude`, `codex`, `pi`, and `opencode`. Both roles default to Claude Code; the default worker count is three.
 
 All agents in a team start in the same folder. Give editing workers separate files, or use one editing worker at a time, to avoid overwriting changes.
 

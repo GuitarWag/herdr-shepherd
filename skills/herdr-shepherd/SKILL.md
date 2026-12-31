@@ -40,6 +40,9 @@ Do not poll the mailbox, sleep, or run wait loops to receive work.
 A message pointer arrives as input in your pane.
 Every session starts in the selected folder.
 Keep each task name unique on the herdr server.
+Warning: `herdr-shepherd TASK` without `--send`, `--read` or `--team` starts a new team.
+The command refuses when an agent of the task is live, or when you pipe text into it.
+To send text to a live team, use `herdr-shepherd TASK --send NAME`.
 
 `--boss-agent` and `--worker-agent` accept `AGENT[:MODEL]`.
 
