@@ -355,9 +355,8 @@ pub fn status(id: &str) -> Result<()> {
 
 /// Move the mailbox of an ended team away. Returns the new folder.
 pub fn archive(task: &str) -> Result<Option<PathBuf>> {
-    cli::task_name(task)?;
     let state = state()?;
-    let mailbox = state.join("mail").join(task);
+    let mailbox = mailbox(task)?;
     if !fs::read_dir(&mailbox).is_ok_and(|mut entries| entries.next().is_some()) {
         return Ok(None);
     }
@@ -377,37 +376,55 @@ fn sent_at(id: &str) -> u128 {
         .unwrap_or(0)
 }
 
+/// The unread messages of a folder that `keep` selects by receiver: time and text.
+fn unread_in(task: &str, folder: &Path, keep: impl Fn(&str) -> bool) -> Vec<(u128, String)> {
+    let mut lines = Vec::new();
+    for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+        let Some((id, false)) = message_file(&entry) else {
+            continue;
+        };
+        let Ok(text) = fs::read(entry.path()) else {
+            continue;
+        };
+        let text = String::from_utf8_lossy(&text);
+        let (from, to) = header(&text);
+        if keep(to) {
+            let time = sent_at(&id);
+            let path = entry.path();
+            let line = format!(
+                "{id}  From: {from}  To: {to}  Task: {task}  Sent: {}\n    {}",
+                ago(time),
+                path.display()
+            );
+            lines.push((time, line));
+        }
+    }
+    lines.sort();
+    lines
+}
+
+pub fn mailbox(task: &str) -> Result<PathBuf> {
+    cli::task_name(task)?;
+    Ok(state()?.join("mail").join(task))
+}
+
+/// All unread messages in the mailbox of a task.
+pub fn unread_of(task: &str) -> Result<Vec<String>> {
+    let lines = unread_in(task, &mailbox(task)?, |_| true);
+    Ok(lines.into_iter().map(|(_, line)| line).collect())
+}
+
 /// List unread mail that no live agent can receive.
 pub fn unread() -> Result<()> {
     let agents = mail::agents()?;
     let closed = state()?.join("closed");
     let mut lines = Vec::new();
     for (task, folder) in mailboxes()? {
-        for entry in fs::read_dir(&folder)?.flatten() {
-            let Some((id, false)) = message_file(&entry) else {
-                continue;
-            };
-            let Ok(text) = fs::read(entry.path()) else {
-                continue;
-            };
-            let text = String::from_utf8_lossy(&text);
-            let (from, to) = header(&text);
-            // A new team can reuse the names, but not the closed mailbox.
-            if !folder.starts_with(&closed)
-                && agents.iter().any(|agent| optional(agent, "name") == to)
-            {
-                continue;
-            }
-            let time = sent_at(&id);
-            lines.push((
-                time,
-                format!(
-                    "{id}  From: {from}  To: {to}  Task: {task}  Sent: {}\n    {}",
-                    ago(time),
-                    entry.path().display()
-                ),
-            ));
-        }
+        // A new team can reuse the names, but not the closed mailbox.
+        let ended = folder.starts_with(&closed);
+        lines.extend(unread_in(&task, &folder, |to| {
+            ended || !agents.iter().any(|agent| optional(agent, "name") == to)
+        }));
     }
     lines.sort();
     for (_, line) in &lines {

@@ -1,6 +1,7 @@
 mod board;
 mod bridge;
 mod cli;
+mod close;
 mod compose;
 mod install;
 mod interactive;
@@ -141,6 +142,9 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         && !target.starts_with('-')
     {
         return focus(target);
+    }
+    if args.first().map(String::as_str) == Some("--close") {
+        return close::run(&args[1..]);
     }
     if args.first().map(String::as_str) == Some("--install") {
         return install::run(&args[1..]);

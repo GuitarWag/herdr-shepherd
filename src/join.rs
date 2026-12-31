@@ -86,7 +86,7 @@ done"#;
     Ok(())
 }
 
-fn registration_lock(task: &str) -> Result<File> {
+pub fn registration_lock(task: &str) -> Result<File> {
     let socket = env::var("HERDR_SOCKET_PATH").unwrap_or_default();
     let digest = Sha256::digest(format!("{socket}\0{task}").as_bytes());
     // Match the previous launcher's lock name so both versions serialize joins.

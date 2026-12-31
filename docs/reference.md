@@ -210,6 +210,31 @@ herdr-shepherd my-task --team --json
 JSON includes each member's name, role, agent type, status, pane ID, and folder.
 Use `herd-view --watch` to inspect all registered sessions after a full installation.
 
+## Close a team
+
+```sh
+herdr-shepherd --close my-task --dry-run
+herdr-shepherd --close my-task
+```
+
+The command does these steps in order:
+
+1. It lists the unread mail of the team.
+2. It prints the folder of the team. For a git worktree, it also prints the branch.
+3. It moves the mailbox to `~/.local/state/herdr-shepherd/closed/<task>/<time>/`.
+4. It closes the panes of the agents with a name of this team. Other panes in the tab stay open.
+
+It never deletes a worktree, a branch or a file of yours. To remove a worktree, use `git worktree remove`.
+The normal cleanup applies to the closed mailbox.
+
+The command closes nothing, and exits with code 2, in these cases:
+
+- An agent of the team works, or waits for an answer in a dialog. `--force` closes it.
+- You run the command from a pane of the team. With `--force`, that pane closes last.
+- Live teams still report to this director. Close those teams first. `--force` does not change this rule.
+
+If herdr cannot close a pane, the mailbox goes back to its place for the agents that stay.
+
 ## Send messages between agents
 
 ```sh

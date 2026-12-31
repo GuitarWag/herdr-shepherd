@@ -361,6 +361,13 @@ Give workers separate tasks.
 Read the reports with `herdr-shepherd my-task --read`.
 Stop each server or background process that you start before you report to the user.
 
+## Close a team
+
+Warning: `herdr-shepherd --close TASK` closes the panes of all agents in the team. Run it only when the user asks for it.
+Run `herdr-shepherd --close TASK --dry-run` first, and show the unread mail and the worktree path to the user.
+The command refuses while an agent works. Do not add `--force` without the approval of the user.
+It deletes no worktree, branch or file.
+
 ## Return control to the user
 
 ```sh

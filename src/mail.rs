@@ -11,15 +11,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-fn folder(task: &str) -> Result<PathBuf> {
-    crate::cli::task_name(task)?;
-    Ok(process::home()?
-        .join(".local/state/herdr-shepherd/mail")
-        .join(task))
-}
-
 fn mailbox(task: &str) -> Result<PathBuf> {
-    let dir = folder(task)?;
+    let dir = trace::mailbox(task)?;
     trace::first_use()?;
     fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -59,7 +52,7 @@ fn ancestors() -> Vec<u64> {
 }
 
 /// The registered name of the current pane, or `user` from a pane without a name.
-fn sender(agents: &[Value]) -> Result<String> {
+pub fn sender(agents: &[Value]) -> Result<String> {
     let pane = env::var("HERDR_PANE_ID").unwrap_or_default();
     let name = |agent: &Value| crate::view::default(optional(agent, "name"), "user").to_owned();
     if pane.is_empty() {

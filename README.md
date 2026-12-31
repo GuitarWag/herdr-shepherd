@@ -87,6 +87,8 @@ This command creates the branch `feat/xyz` from `main`, adds the worktree, and s
 
 To add two workers to a running team, run `herdr-shepherd my-task --add-workers 2`.
 
+To end a team, run `herdr-shepherd --close my-task`. It keeps the mail, the files and the git worktree.
+
 ## Follow the work
 
 Run `herdr-shepherd` in another herdr pane to keep the board open while the team works. It refreshes every two seconds and shows the selected agent's screen and unread messages.

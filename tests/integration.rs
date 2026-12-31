@@ -468,6 +468,17 @@ fn template_starts_the_team_in_a_new_worktree() {
     assert!(!worktree.exists());
     status(&f.run(&args), 0);
     assert!(worktree.join(".git").is_file());
+    let mut agents = f.agents();
+    agents[0]["cwd"] = json!(worktree);
+    f.save_agents(&agents);
+    let result = f.run(&["--close", "feat-xyz"]);
+    status(&result, 0);
+    let line = format!(
+        "The git worktree stays: {} (branch: feat/xyz)",
+        worktree.display()
+    );
+    assert!(stdout(&result).contains(&line), "{}", stdout(&result));
+    assert!(worktree.join(".git").is_file());
     let tab = f
         .calls()
         .into_iter()
@@ -863,6 +874,112 @@ fn template_sets_effort_levels_for_its_own_agents() {
     let launches = f.launches();
     assert!(!launches[0].contains(&"--effort".into()));
     assert!(launches[2].contains(&"high".into()));
+}
+
+fn closed_panes(f: &Fixture) -> Vec<String> {
+    let calls = f.calls().into_iter();
+    calls
+        .filter(|call| call[..2] == ["pane", "close"])
+        .map(|call| call[2].clone())
+        .collect()
+}
+
+fn set_status(f: &Fixture, index: usize, value: &str) {
+    let mut agents = f.agents();
+    agents[index]["agent_status"] = json!(value);
+    f.save_agents(&agents);
+}
+
+fn close_keeps_the_mail_and_closes_only_the_team() {
+    let mut f = Fixture::new();
+    f.team(Some("claude"), Some("other-boss"), &[1, 2]);
+    status(
+        &f.run(&["test", "--send", "w1", "--message", "never read"]),
+        0,
+    );
+    let result = f.run(&["--close", "test", "--dry-run"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("test-w2  pane-2"));
+    assert!(closed_panes(&f).is_empty() && state_files(&f, "closed").is_empty());
+    for state in ["working", "blocked"] {
+        set_status(&f, 1, state);
+        let result = f.run(&["--close", "test"]);
+        status(&result, 2);
+        assert!(stderr(&result).contains(&format!("test-w1 ({state})")));
+    }
+    assert!(closed_panes(&f).is_empty());
+    assert_eq!(state_files(&f, "mail/test").len(), 1);
+    let result = f.run(&["--close", "test", "--force"]);
+    status(&result, 0);
+    let report = stdout(&result);
+    assert!(report.contains("Unread mail of test: 1"), "{report}");
+    assert!(report.contains("From: other-boss  To: test-w1"), "{report}");
+    assert!(
+        report.contains(&format!("The folder stays: {}", f.root.display())),
+        "{report}"
+    );
+    assert_eq!(closed_panes(&f), ["boss-pane", "pane-1", "pane-2"]);
+    assert!(state_files(&f, "mail/test").is_empty());
+    let copy = format!("closed/test/{}", state_files(&f, "closed/test")[0]);
+    assert_eq!(state_files(&f, &copy).len(), 1);
+    f.forget("test");
+    for args in [
+        &["--close", "test"][..],
+        &["--close"],
+        &["--close", "../x"],
+        &["--close", "a", "b"],
+    ] {
+        status(&f.run(args), 2);
+    }
+}
+
+fn close_from_inside_needs_force_and_closes_itself_last() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    f.env.insert("HERDR_PANE_ID".into(), "boss-pane".into());
+    let result = f.run(&["--close", "test"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("your own pane"));
+    status(&f.run(&["--close", "test", "--force"]), 0);
+    assert_eq!(closed_panes(&f), ["pane-1", "boss-pane"]);
+}
+
+fn close_refuses_a_director_with_live_teams() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let mut agents = f.agents();
+    agents
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "org-director", "pane_id": "org",
+        "agent": "claude", "agent_status": "idle", "cwd": f.root}));
+    f.save_agents(&agents);
+    let under = f.home.join(".local/state/herdr-shepherd/under");
+    fs::create_dir_all(&under).unwrap();
+    fs::write(under.join("test"), "org").unwrap();
+    fs::write(under.join("ended"), "org").unwrap();
+    let result = f.run(&["--close", "org", "--force"]);
+    status(&result, 2);
+    assert!(
+        stderr(&result).contains("report to org-director: test."),
+        "{}",
+        stderr(&result)
+    );
+    status(&f.run(&["--close", "test"]), 0);
+    f.forget("test");
+    status(&f.run(&["--close", "org"]), 0);
+    assert_eq!(closed_panes(&f), ["boss-pane", "pane-1", "org"]);
+}
+
+fn close_returns_the_mail_when_a_pane_stays() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    status(&f.run(&["test", "--send", "w1", "--message", "x"]), 0);
+    f.env.insert("HERD_TEST_ERROR".into(), "pane close".into());
+    let result = f.run(&["--close", "test"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("2 pane(s) stay open. The mailbox is back"));
+    assert_eq!(state_files(&f, "mail/test").len(), 1);
 }
 
 fn add_workers_uses_the_choices_of_the_team() {
@@ -3004,6 +3121,10 @@ fn main() {
         opencode_model_creates_the_session_first,
         effort_levels_reach_each_agent,
         template_sets_effort_levels_for_its_own_agents,
+        close_keeps_the_mail_and_closes_only_the_team,
+        close_from_inside_needs_force_and_closes_itself_last,
+        close_refuses_a_director_with_live_teams,
+        close_returns_the_mail_when_a_pane_stays,
         add_workers_uses_the_choices_of_the_team,
         add_workers_works_for_a_team_without_a_record,
         add_workers_closes_unused_panes_after_an_error,

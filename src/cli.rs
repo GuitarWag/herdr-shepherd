@@ -11,6 +11,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
+       herdr-shepherd --close TASK [--force] [--dry-run]
        herdr-shepherd --hold | --resume
        herdr-shepherd --reply ID [--message TEXT]
        herdr-shepherd --status ID | --thread ID
@@ -54,6 +55,9 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --dry-run                      Print commands without creating panes.
   --version                      Print the package version.
   --install [check]              Install or check the command and skill links.
+  --close TASK                   End a team: show its unread mail, keep its mailbox in
+                                 closed/<task>/, and close its panes. Files, branches and
+                                 worktrees stay. --force also closes agents that work.
   --hold                         Hold all mail: store messages and type no pointers.
   --resume                       End the hold and point each agent at its held mail.
   --status ID                    Show when a message was sent, pointed at and read.
