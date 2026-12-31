@@ -148,15 +148,20 @@ impl Drop for Running {
 }
 
 pub fn output(mut command: Command, input: &str) -> Output {
-    let mut child = Running(
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .process_group(0)
-            .spawn()
-            .unwrap(),
-    );
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+    // Another test's fork can hold a script open.
+    let mut child = Running(loop {
+        match command.spawn() {
+            Err(error) if error.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                thread::sleep(Duration::from_millis(5));
+            }
+            child => break child.unwrap(),
+        }
+    });
     child
         .0
         .stdin
