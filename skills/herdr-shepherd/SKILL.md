@@ -213,7 +213,7 @@ When a pointer such as `Message m1-2 from my-task-boss. Run: herdr-shepherd my-t
 It prints the complete message and marks it read.
 Run `herdr-shepherd my-task --read` without an ID to list the unread messages for this pane.
 The sender sees the file name change to `<id>.read.md` after the read.
-Each `--send` and `--read` deletes messages older than seven days.
+The cleanup deletes a message seven days after you read it, and an unread message after 30 days.
 A new team with the same task name starts with an empty mailbox.
 
 If `--send` reports `Held` and not `Sent`, the user holds the mail while they type in a pane.

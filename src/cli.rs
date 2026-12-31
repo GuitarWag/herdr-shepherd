@@ -12,6 +12,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
        herdr-shepherd --hold | --resume
+       herdr-shepherd --clean [--dry-run]
        herdr-shepherd --bridge [--once] | --bridge-status
        herdr-shepherd --bridge-service install|remove|status
        herdr-shepherd focus PANE|AGENT
@@ -44,6 +45,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --install [check]              Install or check the command and skill links.
   --hold                         Hold all mail: store messages and type no pointers.
   --resume                       End the hold and point each agent at its held mail.
+  --clean [--dry-run]            Delete old mail of all tasks. After the first run, a send
+                                 starts the cleanup in the background once a day.
   focus PANE|AGENT               Show a pane such as w15:pG, or a named agent.
   --bridge [--once]              On the hub, move mail to and from other machines.
   --bridge-service install       Run the bridge as a service of this user (launchd or
@@ -57,8 +60,10 @@ No arguments opens the board when input and output use a terminal.
 An explicit worker count must match a list with multiple entries.
 --team accepts only --json. --add-worker rejects boss options and --workers.
 --team, --add-worker, --send and --read infer the task from the boss in the current folder.
-Messages live in ~/.local/state/herdr-shepherd/mail/<task>/ for seven days.
-A new team with the same task name starts with an empty mailbox.
+Messages live in ~/.local/state/herdr-shepherd/mail/<task>/.
+The cleanup deletes a message 7 days after it was read, and an unread message after 30 days.
+An unread message that it deletes leaves a line in ~/.local/state/herdr-shepherd/log/deleted.jsonl.
+A new team with the same task name starts with an empty mailbox. The old one moves to closed/<task>/.
 A task with a live agent, or text on standard input without --send, starts no team.
 --director uses --boss-agent and --boss-model and rejects worker options.
 Running agents cannot change their model, folder, or agent type when they join.
@@ -614,7 +619,7 @@ pub fn create(options: &Options) -> Result<()> {
         if !options.workspace.is_empty() {
             process::herdr(&["workspace", "get", &options.workspace])?;
         }
-        // Every team of one task shares a mailbox, and launch clears it.
+        // Every team of one task shares a mailbox, and launch moves it away.
         let agents = process::herdr(&["agent", "list"])?;
         let live = agents["agents"]
             .as_array()
@@ -653,7 +658,7 @@ pub fn create(options: &Options) -> Result<()> {
         string(&process::herdr(&tab_args)?["root_pane"], "pane_id")?.to_owned()
     };
     if !options.dry {
-        crate::mail::clear(&options.task)?;
+        crate::trace::archive(&options.task)?;
         crate::view::set_director(&options.task, &options.under)?;
     }
     let role = if options.director { "director" } else { "boss" };

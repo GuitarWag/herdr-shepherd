@@ -185,9 +185,24 @@ herdr-shepherd --read
 It types a one-line pointer with the message ID into the target agent and submits it.
 The target agent runs `--read <id>` to print the complete message.
 `--read` without an ID lists the unread messages for the current pane.
-Each `--send` and `--read` deletes messages older than seven days.
 A new team with the same task name starts with an empty mailbox.
+The old mailbox moves to `~/.local/state/herdr-shepherd/closed/<task>/<time>/`.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
+
+### Clean up old mail
+
+```sh
+herdr-shepherd --clean --dry-run    # print the number of old messages, and delete nothing
+herdr-shepherd --clean
+```
+
+The cleanup covers all tasks, also closed ones.
+It deletes a message seven days after an agent read it, and an unread message after 30 days.
+Each unread message that it deletes leaves one line in `~/.local/state/herdr-shepherd/log/deleted.jsonl`: the ID, the sender, the receiver, the task and the time.
+
+After an update from version 0.8.0 or older, run `--clean` one time. Until then, herdr-shepherd deletes no old mail.
+After that, one send each day starts the cleanup in the background. A send never waits for it.
+A new installation has the daily cleanup from the start.
 
 ### A pane that shows a dialog
 

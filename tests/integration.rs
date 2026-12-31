@@ -1633,22 +1633,127 @@ fn send_stores_the_message_and_types_a_short_pointer() {
     status(&f.input(&["--send", "w1"], " \n"), 2);
     assert!(f.mutations().is_empty());
     let mailbox = f.home.join(".local/state/herdr-shepherd/mail/test");
-    let stale = mailbox.join("m1-1.md");
-    fs::write(&stale, "From: user\nTo: test-w1\n\nold\n").unwrap();
-    fs::File::options()
-        .write(true)
-        .open(&stale)
-        .unwrap()
-        .set_modified(std::time::SystemTime::now() - Duration::from_secs(8 * 24 * 60 * 60))
-        .unwrap();
-    let result = f.run(&["--read"]);
-    status(&result, 0);
-    assert!(!stdout(&result).contains("m1-1"));
-    assert!(!stale.exists());
     assert!(mailbox.join(format!("{id}.read.md")).exists());
     f.forget("test");
     status(&f.run(&["test", "--workers", "0"]), 0);
     assert!(!mailbox.exists());
+    let closed = state_files(&f, "closed/test");
+    assert_eq!(closed.len(), 1);
+    let copy = format!("closed/test/{}", closed[0]);
+    assert!(state_files(&f, &copy).contains(&format!("{id}.read.md")));
+}
+
+fn old_file(path: &Path, text: &str, days: u64) {
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, text).unwrap();
+    make_old(path, days);
+}
+
+fn make_old(path: &Path, days: u64) {
+    fs::File::open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - Duration::from_secs(days * 24 * 60 * 60))
+        .unwrap();
+}
+
+fn cleanup_covers_all_tasks_and_logs_unread_mail() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let state = f.home.join(".local/state/herdr-shepherd");
+    let text = "From: gone-boss\nTo: gone-w1\n\nold\n";
+    // Mail of an older version, before the first cleanup.
+    let read = state.join("mail/gone/m1-1.read.md");
+    let lost = state.join("closed/gone/5/m2-1.md");
+    old_file(&read, text, 8);
+    old_file(&lost, text, 31);
+    old_file(&state.join("mail/gone/m3-1.md"), text, 29);
+    old_file(&state.join("mail/gone/m4-1.read.md"), text, 6);
+    old_file(&state.join("mail/gone/notes.txt"), text, 90);
+    old_file(&state.join("mail/test/m5-1.read.md"), text, 90);
+    status(&f.run(&["--send", "w1", "--message", "x"]), 0);
+    let result = f.run(&["--clean", "--dry-run"]);
+    status(&result, 0);
+    let report = stdout(&result);
+    assert!(report.contains("delete 2 read"), "{report}");
+    assert!(report.contains("and 1 unread"), "{report}");
+    assert!(report.contains("3 message(s) stay"), "{report}");
+    assert!(report.contains("is off until you run"), "{report}");
+    assert_eq!(state_files(&f, "mail/test").len(), 2);
+    assert!(read.exists() && lost.exists());
+    status(&f.run(&["--clean"]), 0);
+    assert!(!lost.exists());
+    assert_eq!(
+        state_files(&f, "mail/gone"),
+        ["m3-1.md", "m4-1.read.md", "notes.txt"]
+    );
+    assert_eq!(state_files(&f, "mail/test").len(), 1);
+    let log = fs::read_to_string(state.join("log/deleted.jsonl")).unwrap();
+    assert_eq!(log.lines().count(), 1);
+    for part in ["m2-1", "gone-boss", "gone-w1", "\"task\":\"gone\""] {
+        assert!(log.contains(part), "{log}");
+    }
+    // One send a day starts the cleanup again.
+    old_file(&read, text, 8);
+    status(&f.run(&["--send", "w1", "--message", "x"]), 0);
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(read.exists());
+    make_old(&state.join("cleaned"), 2);
+    status(&f.run(&["--send", "w1", "--message", "x"]), 0);
+    for _ in 0..100 {
+        if !read.exists() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("The daily cleanup did not run.");
+}
+
+fn a_new_installation_cleans_without_a_first_run() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    status(&f.run(&["--read"]), 0);
+    assert_eq!(
+        state_files(&f, "")
+            .iter()
+            .filter(|name| *name == "cleaned")
+            .count(),
+        1
+    );
+}
+
+fn send_does_not_wait_for_25000_old_messages() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let mail = f.home.join(".local/state/herdr-shepherd/mail");
+    // The largest mailbox is the one that the send uses.
+    for (task, count) in (0..90)
+        .map(|n| (format!("t{n}"), 250))
+        .chain([("test".into(), 2500)])
+    {
+        let folder = mail.join(task);
+        fs::create_dir_all(&folder).unwrap();
+        for n in 0..count {
+            let path = folder.join(format!("m{n}-1.read.md"));
+            let file = fs::File::create(path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(1))
+                .unwrap();
+        }
+    }
+    let marker = mail.with_file_name("cleaned");
+    fs::write(&marker, "").unwrap();
+    make_old(&marker, 2);
+    let start = std::time::Instant::now();
+    status(&f.run(&["--send", "w1", "--message", "x"]), 0);
+    // The pause before Enter takes 0.5 s.
+    let time = start.elapsed();
+    assert!(time < Duration::from_secs(3), "{time:?}");
+    for _ in 0..200 {
+        if state_files(&f, "mail/test").len() == 1 && state_files(&f, "mail/t89").is_empty() {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("The cleanup did not end.");
 }
 
 fn stale_pane_id_resolves_the_sender_from_the_process_tree() {
@@ -2388,6 +2493,9 @@ fn main() {
         missing_selected_binary_stops_before_tab_creation,
         dry_run_needs_no_agent_or_herdr_binary,
         workspace_selects_the_herdr_workspace_for_the_tab,
+        cleanup_covers_all_tasks_and_logs_unread_mail,
+        a_new_installation_cleans_without_a_first_run,
+        send_does_not_wait_for_25000_old_messages,
         stale_pane_id_resolves_the_sender_from_the_process_tree,
         hold_stores_mail_and_resume_points_each_recipient_once,
         focus_shows_an_agent_or_the_tab_of_a_pane,

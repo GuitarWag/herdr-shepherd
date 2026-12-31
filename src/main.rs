@@ -10,6 +10,7 @@ mod mail;
 mod process;
 mod service;
 mod template;
+mod trace;
 mod view;
 
 use serde_json::Value;
@@ -112,6 +113,8 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         return Ok(());
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--clean"] => return trace::clean(false),
+        ["--clean", "--dry-run"] => return trace::clean(true),
         ["--bridge"] => return bridge::run(false),
         ["--bridge", "--once"] => return bridge::run(true),
         ["--bridge-status"] => return bridge::status(),

@@ -1,4 +1,4 @@
-use crate::{Result, cli::Options, optional, process, string};
+use crate::{Result, cli::Options, optional, process, string, trace};
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -11,8 +11,6 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-const KEEP: Duration = Duration::from_secs(7 * 24 * 60 * 60);
-
 fn folder(task: &str) -> Result<PathBuf> {
     crate::cli::task_name(task)?;
     Ok(process::home()?
@@ -20,31 +18,11 @@ fn folder(task: &str) -> Result<PathBuf> {
         .join(task))
 }
 
-// ponytail: one file per message; add a sent list if bosses need delivery reports.
-/// Open the mailbox and delete messages older than seven days.
 fn mailbox(task: &str) -> Result<PathBuf> {
     let dir = folder(task)?;
+    trace::first_use()?;
     fs::create_dir_all(&dir)?;
-    let now = SystemTime::now();
-    for entry in fs::read_dir(&dir)?.flatten() {
-        let stale = entry
-            .metadata()
-            .and_then(|data| data.modified())
-            .is_ok_and(|modified| now.duration_since(modified).unwrap_or_default() > KEEP);
-        if stale {
-            let _ = fs::remove_file(entry.path());
-        }
-    }
     Ok(dir)
-}
-
-/// Remove every message of a task. A new team starts with an empty mailbox.
-pub fn clear(task: &str) -> Result<()> {
-    let dir = folder(task)?;
-    if dir.is_dir() {
-        fs::remove_dir_all(dir)?;
-    }
-    Ok(())
 }
 
 pub fn agents() -> Result<Vec<Value>> {
@@ -321,6 +299,10 @@ fn place(
     if pointer.chars().any(char::is_control) || name.chars().any(char::is_control) {
         return Err("An agent name contains a control character.".into());
     }
+    if !dry {
+        // Old mail must not stop new mail.
+        let _ = trace::clean_daily();
+    }
     let path = mailbox(task)?.join(format!("{id}.md"));
     if !dry {
         // A repeated message that the agent read stays read.
@@ -556,6 +538,11 @@ pub fn open(task: &str, id: &str) -> Result<String> {
     let unread = dir.join(format!("{id}.md"));
     let read = dir.join(format!("{id}.read.md"));
     if unread.is_file() {
+        // The seven days start when the agent reads it.
+        let _ = fs::File::options()
+            .append(true)
+            .open(&unread)
+            .and_then(|file| file.set_modified(SystemTime::now()));
         fs::rename(&unread, &read)?;
     } else if !read.is_file() {
         return Err(format!("No message {id} in {}.", dir.display()).into());
