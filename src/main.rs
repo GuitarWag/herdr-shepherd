@@ -113,6 +113,7 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         return Ok(());
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--unread"] => return trace::unread(),
         ["--clean"] => return trace::clean(false),
         ["--clean", "--dry-run"] => return trace::clean(true),
         ["--bridge"] => return bridge::run(false),

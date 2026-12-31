@@ -1,7 +1,10 @@
 //! Mail between machines. The hub starts each SSH call; the other machine
 //! only answers. A message stays in an outbox until the receiver confirms it.
 
-use crate::{Result, mail, process};
+use crate::{
+    Result, mail, process,
+    trace::{ago, now},
+};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -12,7 +15,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     thread,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, UNIX_EPOCH},
 };
 
 const PROTOCOL: u32 = 1;
@@ -134,12 +137,6 @@ struct Status {
 
 fn state() -> Result<PathBuf> {
     Ok(process::home()?.join(".local/state/herdr-shepherd"))
-}
-
-fn now() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |time| time.as_millis())
 }
 
 /// Machine names go into paths and message IDs.
@@ -364,6 +361,14 @@ pub fn queue(
         if from != "user" && !allowed.iter().any(|name| name == from) {
             warnings.push(format!(
                 "{to}@{machine} cannot answer: {from} is not in may_write_to of {machine}."
+            ));
+        }
+        let status = status_of(machine);
+        if status.contact > 0 && !status.agents.iter().any(|name| name == to) {
+            warnings.push(format!(
+                "{machine} had no agent {to} at the last contact, {}. The message is stored. \
+                 You get a notice if the agent is still gone at the delivery.",
+                ago(status.contact)
             ));
         }
         if !runs()? && !recent(status_path(machine)) {
@@ -773,18 +778,6 @@ pub fn run(once: bool) -> Result<()> {
         return Err(format!("{failed} machine(s) did not answer correctly.").into());
     }
     Ok(())
-}
-
-fn ago(time: u128) -> String {
-    if time == 0 {
-        return "never".into();
-    }
-    let seconds = now().saturating_sub(time) / 1000;
-    match seconds {
-        0..120 => format!("{seconds} s ago"),
-        120..7200 => format!("{} min ago", seconds / 60),
-        _ => format!("{} h ago", seconds / 3600),
-    }
 }
 
 fn refusals(machine: &str) -> Result<()> {

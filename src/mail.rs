@@ -192,7 +192,8 @@ pub fn deliver(
     let (pane, status) = if dry {
         ("<pane>".to_owned(), String::new())
     } else {
-        target(&agents, &name)?.ok_or_else(|| unknown(&name))?
+        target(&agents, &name)?
+            .ok_or_else(|| format!("{} The message is not stored.", unknown(&name)))?
     };
     let from = if dry { "user".into() } else { sender(&agents)? };
     director_rule(&from, &name)?;

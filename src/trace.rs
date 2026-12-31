@@ -1,6 +1,6 @@
-//! Work on the mail of all tasks: the cleanup and its log.
+//! Work on the mail of all tasks: the cleanup, its log and the lists.
 
-use crate::{Result, cli, process};
+use crate::{Result, cli, mail, optional, process};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -37,6 +37,19 @@ pub fn now() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |time| time.as_millis())
+}
+
+pub fn ago(time: u128) -> String {
+    if time == 0 {
+        return "never".into();
+    }
+    let seconds = now().saturating_sub(time) / 1000;
+    match seconds {
+        0..120 => format!("{seconds} s ago"),
+        120..7200 => format!("{} min ago", seconds / 60),
+        7200..172_800 => format!("{} h ago", seconds / 3600),
+        _ => format!("{} days ago", seconds / 86_400),
+    }
 }
 
 fn folders_in(path: &Path) -> Vec<(String, PathBuf)> {
@@ -112,6 +125,55 @@ pub fn archive(task: &str) -> Result<Option<PathBuf>> {
     let copy = folder.join(now().to_string());
     fs::rename(mailbox, &copy)?;
     Ok(Some(copy))
+}
+
+/// The time in a message ID.
+fn sent_at(id: &str) -> u128 {
+    id.trim_start_matches('m')
+        .split('-')
+        .next()
+        .and_then(|time| time.parse().ok())
+        .unwrap_or(0)
+}
+
+/// List unread mail that no live agent can receive.
+pub fn unread() -> Result<()> {
+    let agents = mail::agents()?;
+    let closed = state()?.join("closed");
+    let mut lines = Vec::new();
+    for (task, folder) in mailboxes()? {
+        for entry in fs::read_dir(&folder)?.flatten() {
+            let Some((id, false)) = message_file(&entry) else {
+                continue;
+            };
+            let Ok(text) = fs::read(entry.path()) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&text);
+            let (from, to) = header(&text);
+            // A new team can reuse the names, but not the closed mailbox.
+            if !folder.starts_with(&closed)
+                && agents.iter().any(|agent| optional(agent, "name") == to)
+            {
+                continue;
+            }
+            let time = sent_at(&id);
+            lines.push((
+                time,
+                format!(
+                    "{id}  From: {from}  To: {to}  Task: {task}  Sent: {}\n    {}",
+                    ago(time),
+                    entry.path().display()
+                ),
+            ));
+        }
+    }
+    lines.sort();
+    for (_, line) in &lines {
+        println!("{line}");
+    }
+    println!("{} unread message(s) have no live receiver.", lines.len());
+    Ok(())
 }
 
 fn marker() -> Result<PathBuf> {

@@ -1708,6 +1708,57 @@ fn cleanup_covers_all_tasks_and_logs_unread_mail() {
     panic!("The daily cleanup did not run.");
 }
 
+fn unread_lists_mail_whose_receiver_is_gone() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1, 2]);
+    let result = f.run(&["--send", "w9", "--message", "x"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("No agent is named test-w9. The message is not stored."));
+    assert!(state_files(&f, "mail/test").is_empty());
+    for to in ["w1", "w2"] {
+        status(&f.run(&["--send", to, "--message", "x"]), 0);
+    }
+    let day = 24 * 60 * 60 * 1000;
+    let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
+    let id = format!("m{}-1", now - 3 * day);
+    old_file(
+        &f.home
+            .join(format!(".local/state/herdr-shepherd/closed/old/5/{id}.md")),
+        "From: old-boss\nTo: test-w1\n\nx\n",
+        3,
+    );
+    let mut agents = f.agents();
+    agents
+        .as_array_mut()
+        .unwrap()
+        .retain(|agent| agent["name"] != "test-w2");
+    f.save_agents(&agents);
+    let result = f.run(&["--unread"]);
+    status(&result, 0);
+    let report = stdout(&result);
+    let first = format!("{id}  From: old-boss  To: test-w1  Task: old  Sent: 3 days ago\n");
+    assert!(report.starts_with(&first), "{report}");
+    assert!(report.contains("To: test-w2  Task: test"), "{report}");
+    assert!(
+        report.contains("2 unread message(s) have no live receiver."),
+        "{report}"
+    );
+}
+
+fn send_warns_about_a_missing_agent_on_another_machine() {
+    let (mut hub, _vm) = bridged();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let sent = send_as(&mut hub, "lead-boss", "gone-w1@vm", "x");
+    status(&sent, 0);
+    assert!(
+        stdout(&sent).contains("vm had no agent gone-w1"),
+        "{}",
+        stdout(&sent)
+    );
+    let sent = send_as(&mut hub, "lead-boss", "builder-boss@vm", "x");
+    assert!(!stdout(&sent).contains("Warning"), "{}", stdout(&sent));
+}
+
 fn a_new_installation_cleans_without_a_first_run() {
     let mut f = Fixture::new();
     f.team(None, None, &[1]);
@@ -2494,6 +2545,8 @@ fn main() {
         dry_run_needs_no_agent_or_herdr_binary,
         workspace_selects_the_herdr_workspace_for_the_tab,
         cleanup_covers_all_tasks_and_logs_unread_mail,
+        unread_lists_mail_whose_receiver_is_gone,
+        send_warns_about_a_missing_agent_on_another_machine,
         a_new_installation_cleans_without_a_first_run,
         send_does_not_wait_for_25000_old_messages,
         stale_pane_id_resolves_the_sender_from_the_process_tree,

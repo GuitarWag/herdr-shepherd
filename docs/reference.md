@@ -189,6 +189,19 @@ A new team with the same task name starts with an empty mailbox.
 The old mailbox moves to `~/.local/state/herdr-shepherd/closed/<task>/<time>/`.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
 
+### Mail without a receiver
+
+`--send` to an agent that is not alive fails, and its text says that the message is not stored.
+A message to an agent on another machine is stored. `--send` prints a warning when that machine did not have the agent at the last contact.
+
+```sh
+herdr-shepherd --unread
+```
+
+This command lists the unread mail of all tasks whose receiver is gone, the oldest first.
+Each entry has the message ID, sender, receiver, task, age and file.
+Unread mail in the mailbox of a closed team is always in the list.
+
 ### Clean up old mail
 
 ```sh

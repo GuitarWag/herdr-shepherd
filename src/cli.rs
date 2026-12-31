@@ -12,7 +12,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
        herdr-shepherd --hold | --resume
-       herdr-shepherd --clean [--dry-run]
+       herdr-shepherd --unread | --clean [--dry-run]
        herdr-shepherd --bridge [--once] | --bridge-status
        herdr-shepherd --bridge-service install|remove|status
        herdr-shepherd focus PANE|AGENT
@@ -45,6 +45,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --install [check]              Install or check the command and skill links.
   --hold                         Hold all mail: store messages and type no pointers.
   --resume                       End the hold and point each agent at its held mail.
+  --unread                       List the unread mail of all tasks whose receiver is gone.
   --clean [--dry-run]            Delete old mail of all tasks. After the first run, a send
                                  starts the cleanup in the background once a day.
   focus PANE|AGENT               Show a pane such as w15:pG, or a named agent.
