@@ -224,6 +224,17 @@ The mailbox stored the message. Do not send it again.
 The recipient gets a pointer when the user runs `herdr-shepherd --resume`.
 Do not run `--resume` yourself. Continue with other work, or end your turn.
 
+Answer the message with its ID. The answer goes to its sender, so you need no name:
+
+```sh
+herdr-shepherd --reply m1-2 <<'MESSAGE'
+Result: ...
+MESSAGE
+```
+
+`herdr-shepherd --thread m1-2` prints the complete exchange in order.
+`--reply` refuses a message from `user`. Write that answer in your own pane.
+
 ## Agents on another machine
 
 A name with `@`, such as `builder-boss@vm`, is an agent on another machine.

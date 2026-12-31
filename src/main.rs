@@ -113,6 +113,8 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         return Ok(());
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--thread", id] => return trace::thread(id),
+        ["--thread"] => return Err("--thread requires a message ID".into()),
         ["--status", id] => return trace::status(id),
         ["--status"] => return Err("--status requires a message ID".into()),
         ["--unread"] => return trace::unread(),
@@ -144,7 +146,7 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         return install::run(&args[1..]);
     }
     if let Some(mut options) = cli::parse(args)? {
-        if options.task.is_empty() {
+        if options.task.is_empty() && options.operation != cli::Operation::Reply {
             options.task = view::infer_task(&options.cwd)?;
             // The agent list is untrusted input; keep the name safe for paths.
             cli::task_name(&options.task)?;
@@ -163,7 +165,7 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
                 }
                 cli::create(&options)
             }
-            cli::Operation::Send => {
+            cli::Operation::Send | cli::Operation::Reply => {
                 let text = match &options.message {
                     Some(text) => text.clone(),
                     None if std::io::stdin().is_terminal() => {
@@ -177,7 +179,10 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
                         text
                     }
                 };
-                mail::send(&options, &options.to, &text)
+                match &options.message_id {
+                    Some(id) => mail::reply(id, &text, options.dry),
+                    None => mail::send(&options, &options.to, &text),
+                }
             }
             cli::Operation::Read => mail::read(&options, options.message_id.as_deref()),
         }

@@ -71,6 +71,9 @@ pub struct Message {
     created: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// The message that this message answers. Version 0.8.0 ignores it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_to: Option<String>,
     /// Times that the sender keeps in its copy.
     #[serde(default)]
     pub delivered: u128,
@@ -385,6 +388,28 @@ fn apply(machine: &str, notes: &[Note]) -> Result<Vec<String>> {
     Ok(noted)
 }
 
+/// The kept messages to other machines, with the machine.
+pub fn copies() -> Result<Vec<(String, Message)>> {
+    let state = state()?;
+    let mut found = Vec::new();
+    for folder in ["outbox", "sent"] {
+        for entry in fs::read_dir(state.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let machine = entry.file_name().to_string_lossy().into_owned();
+            let messages = files(&entry.path(), ".json");
+            found.extend(
+                messages
+                    .iter()
+                    .filter_map(|path| Some((machine.clone(), load(path)?))),
+            );
+        }
+    }
+    Ok(found)
+}
+
 /// A message to another machine: the machine, the message and its state.
 pub fn sent(id: &str) -> Result<Option<(String, Message, String)>> {
     let state = state()?;
@@ -470,6 +495,7 @@ pub fn queue(
     to: &str,
     machine: &str,
     text: &str,
+    reply_to: Option<&str>,
 ) -> Result<(String, PathBuf, Vec<String>)> {
     machine_name(machine)?;
     agent_name(to)?;
@@ -541,6 +567,7 @@ pub fn queue(
             text: text.into(),
             created: now(),
             reason: None,
+            reply_to: reply_to.map(str::to_owned),
             delivered: 0,
             pointed: 0,
             read: 0,
@@ -591,7 +618,11 @@ fn accept(source: &str, message: &Message, allowed: Option<&[String]>) -> Option
         return verdict(Some(Refusal::NotPermitted));
     }
     let from = format!("{}@{source}", message.from);
-    match mail::receive(&message.task, &message.to, &from, id, text) {
+    let reply_to = message
+        .reply_to
+        .as_deref()
+        .filter(|id| id.len() <= MAX_NAME && mail::message_id(id).is_ok());
+    match mail::receive(&message.task, &message.to, &from, id, text, reply_to) {
         Ok(mail::Received::Stored) => {
             fs::create_dir_all(receipt.parent()?).ok()?;
             File::create(receipt).ok()?;
@@ -815,6 +846,7 @@ fn record_refused(machine: &str, message: &Message, reason: Refusal) -> Result<(
             text: String::new(),
             created: now(),
             reason: Some(reason.text().into()),
+            reply_to: None,
             delivered: 0,
             pointed: 0,
             read: 0,

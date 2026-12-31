@@ -12,7 +12,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd --interactive [--dry-run]
        herdr-shepherd --install [check]
        herdr-shepherd --hold | --resume
-       herdr-shepherd --status ID
+       herdr-shepherd --reply ID [--message TEXT]
+       herdr-shepherd --status ID | --thread ID
        herdr-shepherd --unread | --clean [--dry-run]
        herdr-shepherd --bridge [--once] | --bridge-status
        herdr-shepherd --bridge-service install|remove|status
@@ -26,7 +27,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --team                         Show the team across tabs.
   --json                         Use JSON with --team.
   --send boss|wN|NAME[@MACHINE]  Store a message and point the agent at it.
-  --message TEXT                 The message for --send. Default: standard input.
+  --reply ID                     Answer the sender of a message.
+  --message TEXT                 The text for --send or --reply. Default: standard input.
   --read [ID]                    Print a message, or list unread messages for this pane.
   --boss-agent AGENT[:MODEL]     claude, codex, pi or opencode. Default: claude.
   --worker-agent AGENT[:MODEL]   Repeat for an ordered list of workers.
@@ -47,6 +49,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --hold                         Hold all mail: store messages and type no pointers.
   --resume                       End the hold and point each agent at its held mail.
   --status ID                    Show when a message was sent, pointed at and read.
+  --thread ID                    Print a message with all its replies, in order.
   --unread                       List the unread mail of all tasks whose receiver is gone.
   --clean [--dry-run]            Delete old mail of all tasks. After the first run, a send
                                  starts the cleanup in the background once a day.
@@ -83,6 +86,7 @@ pub enum Operation {
     Join,
     Team,
     Send,
+    Reply,
     Read,
 }
 
@@ -99,7 +103,7 @@ pub struct Options {
     pub boss_model: String,
     pub worker_model: String,
     pub change_directory: bool,
-    /// The --send target and the --read message ID.
+    /// The --send target, and the message ID of --read or --reply.
     pub to: String,
     pub message: Option<String>,
     pub message_id: Option<String>,
@@ -219,9 +223,11 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     }
                 }
             }
-            "--team" | "--add-worker" | "--send" | "--read" => {
+            "--team" | "--add-worker" | "--send" | "--reply" | "--read" => {
                 if options.operation != Operation::Create {
-                    return Err("select one of --add-worker, --team, --send and --read".into());
+                    return Err(
+                        "select one of --add-worker, --team, --send, --reply and --read".into(),
+                    );
                 }
                 options.operation = match option {
                     "--team" => Operation::Team,
@@ -234,6 +240,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                             .ok_or("--send requires a target: boss, wN or an agent name")?
                             .clone();
                         Operation::Send
+                    }
+                    "--reply" => {
+                        index += 1;
+                        let id = args.get(index).ok_or("--reply requires a message ID")?;
+                        options.message_id = Some(id.clone());
+                        Operation::Reply
                     }
                     _ => {
                         if let Some(value) = args
@@ -355,8 +367,9 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             return Err("--under requires a boss, not --director".into());
         }
     }
-    if options.message.is_some() && options.operation != Operation::Send {
-        return Err("--message requires --send".into());
+    if options.message.is_some() && !matches!(options.operation, Operation::Send | Operation::Reply)
+    {
+        return Err("--message requires --send or --reply".into());
     }
     match options.operation {
         Operation::Team
@@ -364,8 +377,12 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         {
             return Err("--team accepts only --json".into());
         }
-        Operation::Send | Operation::Read if create_options || worker_options => {
-            return Err("--send and --read accept only --cwd, --message and --dry-run".into());
+        Operation::Send | Operation::Reply | Operation::Read
+            if create_options || worker_options =>
+        {
+            return Err(
+                "--send, --reply and --read accept only --cwd, --message and --dry-run".into(),
+            );
         }
         Operation::Join => {
             if create_options {

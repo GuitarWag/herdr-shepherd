@@ -241,7 +241,7 @@ impl Board {
                 let task = crate::view::team_name(&to)
                     .map_or("", |(task, _)| task)
                     .to_owned();
-                match crate::mail::deliver(&task, &to, &text, false) {
+                match crate::mail::deliver(&task, &to, &text, None, false) {
                     Ok((id, name, _, pointer)) => {
                         self.modal = None;
                         self.notice = match pointer {

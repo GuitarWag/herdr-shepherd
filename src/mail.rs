@@ -116,8 +116,41 @@ pub fn message_id(value: &str) -> Result<()> {
 }
 
 pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
-    let (id, name, path, pointer) = deliver(&options.task, to, text, options.dry)?;
-    if options.dry {
+    deliver_and_report(&options.task, to, text, None, options.dry)
+}
+
+/// Answer the sender of a message.
+pub fn reply(id: &str, text: &str, dry: bool) -> Result<()> {
+    message_id(id)?;
+    let Some((task, path, _)) = trace::find(id)? else {
+        return Err(format!("No agent of this machine received the message {id}.").into());
+    };
+    let content = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+    let (from, _) = trace::header(&content);
+    if from == "user" {
+        return Err(format!(
+            "The user sent {id} and has no mailbox. Write the answer in your own pane."
+        )
+        .into());
+    }
+    if from.starts_with("bridge@") {
+        return Err(format!("{id} is a notice of the bridge. Nobody reads an answer.").into());
+    }
+    if !dry && sender(&agents()?)? == from {
+        return Err(format!("You sent {id}. A reply goes to the sender of a message.").into());
+    }
+    deliver_and_report(&task, from, text, Some(id), dry)
+}
+
+fn deliver_and_report(
+    task: &str,
+    to: &str,
+    text: &str,
+    reply_to: Option<&str>,
+    dry: bool,
+) -> Result<()> {
+    let (id, name, path, pointer) = deliver(task, to, text, reply_to, dry)?;
+    if dry {
         println!("Dry run. No message is stored.");
     } else if let Pointer::Queued(warnings) = pointer {
         println!(
@@ -163,6 +196,7 @@ pub fn deliver(
     task: &str,
     to: &str,
     text: &str,
+    reply_to: Option<&str>,
     dry: bool,
 ) -> Result<(String, String, PathBuf, Pointer)> {
     let text = text.trim();
@@ -184,7 +218,8 @@ pub fn deliver(
         }
         let from = sender(&agents()?)?;
         director_rule(&from, &name)?;
-        let (id, path, warnings) = crate::bridge::queue(task, &from, &name, machine, text)?;
+        let (id, path, warnings) =
+            crate::bridge::queue(task, &from, &name, machine, text, reply_to)?;
         return Ok((id, full, path, Pointer::Queued(warnings)));
     }
     let name = member(task, to);
@@ -198,7 +233,7 @@ pub fn deliver(
     let from = if dry { "user".into() } else { sender(&agents)? };
     director_rule(&from, &name)?;
     let id = format!("m{}-{}", now()?, std::process::id());
-    let (path, pointer) = place(task, &name, &pane, &status, &from, &id, text, dry)?;
+    let (path, pointer) = place(task, &name, &pane, &status, &from, &id, text, reply_to, dry)?;
     Ok((id, name, path, pointer))
 }
 
@@ -258,14 +293,21 @@ pub enum Received {
 }
 
 /// Store and point a message of another machine with its ID.
-pub fn receive(task: &str, name: &str, from: &str, id: &str, text: &str) -> Result<Received> {
+pub fn receive(
+    task: &str,
+    name: &str,
+    from: &str,
+    id: &str,
+    text: &str,
+    reply_to: Option<&str>,
+) -> Result<Received> {
     if director_rule(from, name).is_err() {
         return Ok(Received::DirectorRule);
     }
     let Some((pane, status)) = target(&agents()?, name)? else {
         return Ok(Received::NoSuchAgent);
     };
-    place(task, name, &pane, &status, from, id, text, false)?;
+    place(task, name, &pane, &status, from, id, text, reply_to, false)?;
     Ok(Received::Stored)
 }
 
@@ -273,7 +315,7 @@ pub fn receive(task: &str, name: &str, from: &str, id: &str, text: &str) -> Resu
 pub fn notify(task: &str, name: &str, from: &str, text: &str) -> Result<()> {
     if let Some((pane, status)) = target(&agents()?, name)? {
         let id = format!("m{}-{}", now()?, std::process::id());
-        place(task, name, &pane, &status, from, &id, text, false)?;
+        place(task, name, &pane, &status, from, &id, text, None, false)?;
     }
     Ok(())
 }
@@ -288,6 +330,7 @@ fn place(
     from: &str,
     id: &str,
     text: &str,
+    reply_to: Option<&str>,
     dry: bool,
 ) -> Result<(PathBuf, Pointer)> {
     // The recipient team owns the message, so its --read list shows it.
@@ -311,7 +354,7 @@ fn place(
             return Ok((path, Pointer::Typed));
         }
         fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
-        trace::log("sent", id, task, from, name);
+        trace::log("sent", id, task, from, name, reply_to);
         if note_held(task, name)? {
             return Ok((path, Pointer::Held));
         }
@@ -435,7 +478,7 @@ fn log_pointer(pointer: &str) {
 
 /// Log an event of a message, and report it to the machine of the sender.
 fn happened(event: &str, id: &str) {
-    trace::log(event, id, "", "", "");
+    trace::log(event, id, "", "", "", None);
     let _ = crate::bridge::note(id, event);
 }
 

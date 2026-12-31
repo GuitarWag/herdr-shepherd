@@ -1844,6 +1844,107 @@ fn status_follows_a_message_to_another_machine() {
     assert!(state(&hub, &gone).starts_with("not delivered: No agent"));
 }
 
+fn reply_answers_the_sender_and_thread_shows_the_exchange() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1, 2]);
+    let run = |f: &mut Fixture, pane: &str, args: &[&str]| {
+        f.env.insert("HERDR_PANE_ID".into(), pane.into());
+        f.run(args)
+    };
+    let first = sent_id(&run(
+        &mut f,
+        "boss-pane",
+        &["--send", "w1", "--message", "question"],
+    ));
+    let other = sent_id(&run(
+        &mut f,
+        "boss-pane",
+        &["--send", "w2", "--message", "other"],
+    ));
+    f.clear_calls();
+    f.env.insert("HERDR_PANE_ID".into(), "pane-1".into());
+    let second = sent_id(&f.input(&["--reply", &first], "answer\nline two\n"));
+    assert_eq!(pointers(&f).len(), 1);
+    assert!(pointers(&f)[0].contains("from test-w1."));
+    let third = sent_id(&run(
+        &mut f,
+        "boss-pane",
+        &["--reply", &second, "--message", "thanks"],
+    ));
+    for id in [&first, &second, &third] {
+        let result = f.run(&["--thread", id]);
+        status(&result, 0);
+        let text = stdout(&result);
+        let places: Vec<_> = ["question", "answer\nline two", "thanks"]
+            .iter()
+            .map(|part| text.find(part).unwrap())
+            .collect();
+        assert!(places.is_sorted(), "{text}");
+        assert!(text.contains(&format!("{second}  From: test-w1  To: test-boss  Sent: ")));
+        assert!(!text.contains(&other));
+    }
+    // The boss sent this one, and the user has no mailbox.
+    let result = f.run(&["--reply", &first, "--message", "x"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("You sent"));
+    let user = sent_id(&run(
+        &mut f,
+        "",
+        &["test", "--send", "w1", "--message", "from user"],
+    ));
+    let result = run(&mut f, "pane-1", &["--reply", &user, "--message", "x"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("has no mailbox"));
+    for args in [
+        vec!["--reply"],
+        vec!["--reply", "m9-9", "--message", "x"],
+        vec!["--reply", "../x", "--message", "x"],
+        vec!["--thread", "m9-9"],
+        vec!["--reply", &first, "--send", "w1"],
+    ] {
+        status(&f.run(&args), 2);
+    }
+    // A message of an older version prints alone.
+    let mail = f.home.join(".local/state/herdr-shepherd/mail/test");
+    fs::write(mail.join("m1-1.read.md"), "From: a\nTo: b\n\nold text\n").unwrap();
+    let result = f.run(&["--thread", "m1-1"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("From: a  To: b") && stdout(&result).contains("old text"));
+    // The exchange stays in order when the cleanup deleted a text.
+    fs::remove_file(mail.join(format!("{second}.md"))).unwrap();
+    let text = stdout(&f.run(&["--thread", &first]));
+    assert!(text.contains("The cleanup deleted this text") && text.contains("thanks"));
+}
+
+fn reply_and_thread_cross_machines() {
+    let (mut hub, mut vm) = bridged();
+    let first = sent_id(&send_as(
+        &mut hub,
+        "lead-boss",
+        "builder-boss@vm",
+        "question",
+    ));
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    vm.env.insert("HERDR_PANE_ID".into(), "builder-boss".into());
+    let second = sent_id(&vm.run(&["--reply", &first, "--message", "answer"]));
+    vm.env.remove("HERDR_PANE_ID");
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    hub.env.insert("HERDR_PANE_ID".into(), "lead-boss".into());
+    sent_id(&hub.run(&["--reply", &second, "--message", "thanks"]));
+    hub.env.remove("HERDR_PANE_ID");
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    for machine in [&hub, &vm] {
+        let result = machine.run(&["--thread", &second]);
+        status(&result, 0);
+        let text = stdout(&result);
+        let places: Vec<_> = ["question", "answer", "thanks"]
+            .iter()
+            .map(|part| text.find(part).unwrap_or_else(|| panic!("{part}: {text}")))
+            .collect();
+        assert!(places.is_sorted(), "{text}");
+    }
+}
+
 fn a_new_installation_cleans_without_a_first_run() {
     let mut f = Fixture::new();
     f.team(None, None, &[1]);
@@ -2634,6 +2735,8 @@ fn main() {
         send_warns_about_a_missing_agent_on_another_machine,
         status_shows_sent_pointed_and_read,
         status_follows_a_message_to_another_machine,
+        reply_answers_the_sender_and_thread_shows_the_exchange,
+        reply_and_thread_cross_machines,
         a_new_installation_cleans_without_a_first_run,
         send_does_not_wait_for_25000_old_messages,
         stale_pane_id_resolves_the_sender_from_the_process_tree,

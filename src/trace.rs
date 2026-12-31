@@ -3,6 +3,7 @@
 use crate::{Result, bridge, cli, mail, optional, process};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     env,
     fs::{self, DirEntry, OpenOptions},
     io::{ErrorKind, Write},
@@ -28,6 +29,9 @@ struct Event {
     to: String,
     #[serde(default)]
     task: String,
+    /// The message that this message answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_to: Option<String>,
 }
 
 fn state() -> Result<PathBuf> {
@@ -114,7 +118,7 @@ fn append(file: &str, event: &Event) -> Result<()> {
 }
 
 /// Record what happened to a message. A full disk must not stop the mail.
-pub fn log(event: &str, id: &str, task: &str, from: &str, to: &str) {
+pub fn log(event: &str, id: &str, task: &str, from: &str, to: &str, reply_to: Option<&str>) {
     // One file for 30 days, so the cleanup deletes complete files.
     let file = format!("{}.jsonl", now() / (30 * DAY.as_millis()));
     let _ = append(
@@ -126,6 +130,7 @@ pub fn log(event: &str, id: &str, task: &str, from: &str, to: &str) {
             from: from.into(),
             to: to.into(),
             task: task.into(),
+            reply_to: reply_to.map(str::to_owned),
         },
     );
 }
@@ -142,16 +147,16 @@ fn logs() -> Result<Vec<PathBuf>> {
     Ok(paths)
 }
 
-fn events(id: &str) -> Result<Vec<Event>> {
+/// The log lines that contain a text. The text saves the parse of the others.
+fn events(part: &str) -> Result<Vec<Event>> {
     let mut found = Vec::new();
     for path in logs()? {
         let text = fs::read(path)?;
         found.extend(
             String::from_utf8_lossy(&text)
                 .lines()
-                .filter(|line| line.contains(id))
-                .filter_map(|line| serde_json::from_str::<Event>(line).ok())
-                .filter(|event| event.id == id),
+                .filter(|line| line.contains(part))
+                .filter_map(|line| serde_json::from_str::<Event>(line).ok()),
         );
     }
     Ok(found)
@@ -181,7 +186,7 @@ fn clock(millis: u128) -> String {
 }
 
 /// The file of a message in a mailbox, its task, and whether it was read.
-fn find(id: &str) -> Result<Option<(String, PathBuf, bool)>> {
+pub fn find(id: &str) -> Result<Option<(String, PathBuf, bool)>> {
     for (task, folder) in mailboxes()? {
         for (end, read) in [("md", false), ("read.md", true)] {
             let path = folder.join(format!("{id}.{end}"));
@@ -191,6 +196,82 @@ fn find(id: &str) -> Result<Option<(String, PathBuf, bool)>> {
         }
     }
     Ok(None)
+}
+
+/// The text of a message file without its two header lines.
+fn body(text: &str) -> &str {
+    text.splitn(3, '\n').nth(2).unwrap_or("").trim()
+}
+
+/// Print a message with all messages before and after it, in order.
+pub fn thread(id: &str) -> Result<()> {
+    mail::message_id(id)?;
+    let copies = bridge::copies()?;
+    let mut links: Vec<(String, String)> = events("\"reply_to\"")?
+        .into_iter()
+        .filter_map(|event| Some((event.id, event.reply_to?)))
+        .collect();
+    links.extend(
+        copies
+            .iter()
+            .filter_map(|(_, copy)| Some((copy.id.clone(), copy.reply_to.clone()?))),
+    );
+    let mut ids = vec![id.to_owned()];
+    let mut index = 0;
+    while index < ids.len() {
+        for (answer, question) in &links {
+            for (one, other) in [(answer, question), (question, answer)] {
+                if *one == ids[index] && !ids.contains(other) {
+                    ids.push(other.clone());
+                }
+            }
+        }
+        index += 1;
+    }
+    // The clocks of two machines differ, but an answer follows its question.
+    let mut times: HashMap<String, u128> = ids.iter().map(|id| (id.clone(), sent_at(id))).collect();
+    for _ in 0..ids.len() {
+        for (answer, question) in &links {
+            if let (Some(&before), Some(after)) = (times.get(question), times.get(answer))
+                && *after <= before
+            {
+                times.insert(answer.clone(), before + 1);
+            }
+        }
+    }
+    ids.sort_by_key(|id| times[id]);
+    let mut known = false;
+    let mut report = String::new();
+    for id in &ids {
+        let copy = copies.iter().find(|(_, copy)| copy.id == *id);
+        let (from, to, text) = if let Some((_, path, _)) = find(id)? {
+            let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+            let (from, to) = header(&text);
+            (from.to_owned(), to.to_owned(), body(&text).to_owned())
+        } else if let Some((machine, copy)) = copy {
+            let to = format!("{}@{machine}", copy.to);
+            (copy.from.clone(), to, copy.text.clone())
+        } else if let Some(event) = events(id)?
+            .into_iter()
+            .find(|event| event.id == *id && !event.from.is_empty())
+        {
+            let text = "(The cleanup deleted this text.)".to_owned();
+            (event.from, event.to, text)
+        } else {
+            report += &format!("{id}  (This message is not on this machine.)\n\n");
+            continue;
+        };
+        known = true;
+        report += &format!(
+            "{id}  From: {from}  To: {to}  Sent: {}\n\n{text}\n\n",
+            clock(sent_at(id))
+        );
+    }
+    if !known {
+        return Err(format!("No message {id} is on this machine.").into());
+    }
+    print!("{report}");
+    Ok(())
 }
 
 /// Show when a message was sent, pointed at and read.
@@ -226,7 +307,8 @@ pub fn status(id: &str) -> Result<()> {
         }
         return Ok(());
     }
-    let events = events(id)?;
+    let mut events = events(id)?;
+    events.retain(|event| event.id == id);
     let time = |name: &str| {
         events
             .iter()
@@ -408,6 +490,7 @@ pub fn clean(dry: bool) -> Result<()> {
                             from: from.into(),
                             to: to.into(),
                             task: task.clone(),
+                            reply_to: None,
                         },
                     )?;
                 }

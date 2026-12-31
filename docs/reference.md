@@ -189,6 +189,21 @@ A new team with the same task name starts with an empty mailbox.
 The old mailbox moves to `~/.local/state/herdr-shepherd/closed/<task>/<time>/`.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
 
+### Answer a message
+
+```sh
+herdr-shepherd --reply m1761153600123-4242 --message "Three callers: ..."
+herdr-shepherd --thread m1761153600123-4242
+```
+
+`--reply` sends the text to the sender of the message, also on another machine, and records which message it answers.
+It needs no task and no name. It takes the text from `--message` or from standard input, as `--send` does.
+It refuses a message from `user` or from `bridge@<machine>`, because they have no mailbox.
+
+`--thread` takes the ID of any message in an exchange, and prints the complete exchange in order.
+A message with no recorded reply prints alone. This applies to all mail of version 0.8.0 and older.
+When the cleanup deleted a text, its line stays with the sender, receiver and time.
+
 ### Follow a message
 
 ```sh
