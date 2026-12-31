@@ -1922,6 +1922,103 @@ fn bridge_repeats_after_a_lost_confirmation_without_a_duplicate() {
     assert_eq!(state_files(&hub, "mail/lead").len(), 1);
 }
 
+fn write_script(path: &Path, text: &str) {
+    fs::write(path, text).unwrap();
+    fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+fn bridge_does_not_call_a_machine_that_is_off() {
+    let (mut hub, vm) = bridged();
+    let config = hub.home.join(".config/herdr-shepherd/bridge.yaml");
+    let text = fs::read_to_string(&config).unwrap();
+    fs::write(&config, format!("{text}    only_if: '[ -e on ]'\n")).unwrap();
+    status(&send_as(&mut hub, "lead-boss", "builder-boss@vm", "x"), 0);
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert!(!hub.root.join("ssh.log").exists());
+    let report = stdout(&hub.run(&["--bridge-status"]));
+    assert!(report.contains("vm: off. "), "{report}");
+    assert!(report.contains("Waiting: 1 to vm"), "{report}");
+    fs::write(hub.root.join("on"), "").unwrap();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    assert_eq!(pointers(&vm).len(), 1);
+}
+
+fn send_warns_when_the_bridge_does_not_run() {
+    let (mut hub, mut vm) = bridged();
+    let old = std::time::SystemTime::now() - Duration::from_secs(120);
+    let sent = send_as(&mut hub, "lead-boss", "builder-boss@vm", "x");
+    status(&sent, 0);
+    assert!(stdout(&sent).contains("The bridge does not run"));
+    assert_eq!(state_files(&hub, "outbox/vm").len(), 1);
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let sent = send_as(&mut hub, "lead-boss", "builder-boss@vm", "x");
+    assert!(!stdout(&sent).contains("Warning"), "{}", stdout(&sent));
+    let sent = send_as(&mut vm, "builder-boss", "lead-boss@mac", "x");
+    assert!(!stdout(&sent).contains("Warning"), "{}", stdout(&sent));
+    let peer = vm.home.join(".local/state/herdr-shepherd/bridge/peer.json");
+    let file = fs::File::options().write(true).open(peer).unwrap();
+    file.set_modified(old).unwrap();
+    let sent = send_as(&mut vm, "builder-boss", "lead-boss@mac", "x");
+    assert!(stdout(&sent).contains("did not call for a minute"));
+}
+
+fn bridge_service_installs_checks_and_removes() {
+    let (mut hub, vm) = bridged();
+    let mac = cfg!(target_os = "macos");
+    let log = hub.root.join("manager.log");
+    let running = hub.root.join("running");
+    write_script(
+        &hub.bin.join(if mac { "launchctl" } else { "systemctl" }),
+        &format!(
+            r#"#!/bin/sh
+echo "$*" >> '{log}'
+case "$*" in
+    print*) [ -e '{running}' ] && echo '	state = running' ;;
+    *is-active*) [ -e '{running}' ] ;;
+    bootstrap*|*restart*) : > '{running}' ;;
+    bootout*|*disable*) /bin/rm -f '{running}' ;;
+esac
+"#,
+            log = log.display(),
+            running = running.display()
+        ),
+    );
+    let file = hub.home.join(if mac {
+        "Library/LaunchAgents/herdr-shepherd.bridge.plist"
+    } else {
+        ".config/systemd/user/herdr-shepherd-bridge.service"
+    });
+    status(&hub.run(&["--bridge-service", "status"]), 2);
+    status(&hub.run(&["--bridge-service"]), 2);
+    hub.env
+        .insert("SSH_AUTH_SOCK".into(), "/run/agent/ssh".into());
+    for _ in 0..2 {
+        status(&hub.run(&["--bridge-service", "install"]), 0);
+        let text = fs::read_to_string(&file).unwrap();
+        for expected in ["/run/agent/ssh", "--bridge", hub.bin.to_str().unwrap()] {
+            assert!(text.contains(expected), "{text}");
+        }
+    }
+    status(&hub.run(&["--bridge-service", "status"]), 0);
+    hub.env
+        .insert("SSH_AUTH_SOCK".into(), "/tmp/ssh-x/agent.1".into());
+    let result = hub.run(&["--bridge-service", "install"]);
+    assert!(stdout(&result).contains("is temporary"));
+    assert!(!fs::read_to_string(&file).unwrap().contains("/tmp/ssh-x"));
+    fs::remove_file(&running).unwrap();
+    status(&hub.run(&["--bridge-service", "status"]), 2);
+    for expected in ["Removed the bridge", "is not installed"] {
+        let result = hub.run(&["--bridge-service", "remove"]);
+        status(&result, 0);
+        assert!(stdout(&result).contains(expected));
+    }
+    assert!(!file.exists());
+    // Only the hub starts connections.
+    let result = vm.run(&["--bridge-service", "install"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("on the hub only"));
+}
+
 fn bridge_keeps_mail_while_a_machine_is_off() {
     let (mut hub, vm) = bridged();
     fs::write(hub.root.join("down"), "").unwrap();
@@ -2296,6 +2393,9 @@ fn main() {
         focus_shows_an_agent_or_the_tab_of_a_pane,
         bridge_delivers_both_ways_and_the_from_address_answers,
         bridge_repeats_after_a_lost_confirmation_without_a_duplicate,
+        bridge_does_not_call_a_machine_that_is_off,
+        send_warns_when_the_bridge_does_not_run,
+        bridge_service_installs_checks_and_removes,
         bridge_keeps_mail_while_a_machine_is_off,
         bridge_tells_the_sender_about_refused_and_expired_mail,
         bridge_rejects_false_senders_and_unsafe_fields,

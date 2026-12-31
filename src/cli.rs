@@ -13,6 +13,7 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
        herdr-shepherd --install [check]
        herdr-shepherd --hold | --resume
        herdr-shepherd --bridge [--once] | --bridge-status
+       herdr-shepherd --bridge-service install|remove|status
        herdr-shepherd focus PANE|AGENT
        hs --template NAME [--branch-name BRANCH] [--destination PATH]
   -h, --help                     Show this help.
@@ -45,6 +46,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --resume                       End the hold and point each agent at its held mail.
   focus PANE|AGENT               Show a pane such as w15:pG, or a named agent.
   --bridge [--once]              On the hub, move mail to and from other machines.
+  --bridge-service install       Run the bridge as a service of this user (launchd or
+                                 systemd). remove and status undo and check it.
   --bridge-status                Show each machine, waiting mail and refused mail.
                                  Config: ~/.config/herdr-shepherd/bridge.yaml.
 

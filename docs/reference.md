@@ -230,6 +230,7 @@ machines:
     ssh: agent-vm
     may_write_to: [builder-boss]
     # command: /opt/tools/herdr-shepherd
+    # only_if: my-vm-tool list --running | grep -qx vm
 ```
 
 | Key | Meaning |
@@ -238,6 +239,10 @@ machines:
 | `ssh` | The SSH target of the machine. It does not start with `-`. |
 | `may_write_to` | The hub agents that the machine may write to. An empty or missing list permits none. |
 | `command` | The herdr-shepherd path on the machine, when it is not on `PATH`, in `~/.local/bin` or in `~/.cargo/bin`. |
+| `only_if` | A shell command on the hub. When it fails, the machine is off, and the bridge does not call `ssh`. |
+
+Some virtual machine tools start a machine when `ssh` calls it.
+Set `only_if` for such a machine, so the bridge does not start it.
 
 Machine names use letters, digits and dash.
 The hub may write to every agent on a machine.
@@ -248,7 +253,24 @@ herdr-shepherd --bridge --once    # one pass, then exit
 herdr-shepherd --bridge-status    # contact, waiting mail and refused mail
 ```
 
-Restart the bridge after you change the config.
+Restart the bridge after you change the config or update herdr-shepherd.
+
+Run the bridge as a service of your user:
+
+```sh
+herdr-shepherd --bridge-service install    # also restarts it, after an update or a config change
+herdr-shepherd --bridge-service status     # exit code 2 when it does not run
+herdr-shepherd --bridge-service remove
+```
+
+The service uses launchd on macOS and `systemd --user` on Linux.
+It starts at each login, and again 10 seconds after a crash.
+On Linux, it stops at the logout, unless you run `loginctl enable-linger`.
+`install` records `PATH`, `HERDR_SOCKET_PATH` and `SSH_AUTH_SOCK` from your shell, because the service does not read your shell files.
+It does not record an SSH agent socket in a temporary folder, because that path changes.
+On macOS, the service then uses the SSH agent of the login. In other cases, set `IdentityAgent` or a key file in `~/.ssh/config`.
+
+When the bridge does not run, `--send NAME@MACHINE` stores the message and prints a warning.
 The bridge runs `ssh` with `BatchMode=yes`, so the key must work with no prompt.
 A key that asks for a touch or a password for each use stops the bridge.
 

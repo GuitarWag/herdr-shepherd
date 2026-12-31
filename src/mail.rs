@@ -141,12 +141,12 @@ pub fn send(options: &Options, to: &str, text: &str) -> Result<()> {
     let (id, name, path, pointer) = deliver(&options.task, to, text, options.dry)?;
     if options.dry {
         println!("Dry run. No message is stored.");
-    } else if let Pointer::Queued(warning) = pointer {
+    } else if let Pointer::Queued(warnings) = pointer {
         println!(
             "Queued {id} for {name}: {}. The bridge delivers it.",
             path.display()
         );
-        if let Some(warning) = warning {
+        for warning in warnings {
             println!("Warning: {warning}");
         }
     } else if pointer == Pointer::Held {
@@ -174,8 +174,8 @@ pub enum Pointer {
     Held,
     /// The pane shows a dialog; a background process types it when the dialog is gone.
     Waits,
-    /// In the outbox for another machine, with a warning for the sender.
-    Queued(Option<String>),
+    /// In the outbox for another machine, with warnings for the sender.
+    Queued(Vec<String>),
 }
 
 /// Store a message and point the agent at it. Returns the ID, target name, file,
@@ -197,12 +197,17 @@ pub fn deliver(
         let name = member(task, name);
         let full = format!("{name}@{machine}");
         if dry {
-            return Ok((String::new(), full, PathBuf::new(), Pointer::Queued(None)));
+            return Ok((
+                String::new(),
+                full,
+                PathBuf::new(),
+                Pointer::Queued(Vec::new()),
+            ));
         }
         let from = sender(&agents()?)?;
         director_rule(&from, &name)?;
-        let (id, path, warning) = crate::bridge::queue(task, &from, &name, machine, text)?;
-        return Ok((id, full, path, Pointer::Queued(warning)));
+        let (id, path, warnings) = crate::bridge::queue(task, &from, &name, machine, text)?;
+        return Ok((id, full, path, Pointer::Queued(warnings)));
     }
     let name = member(task, to);
     let agents = if dry { Vec::new() } else { agents()? };

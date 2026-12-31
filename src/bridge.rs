@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     env,
     fs::{self, File, OpenOptions},
-    io::{IsTerminal, Read},
+    io::{IsTerminal, Read, Write},
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     process::Command,
@@ -16,6 +16,7 @@ use std::{
 };
 
 const PROTOCOL: u32 = 1;
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Keeps one SSH call inside its time limit; each pointer takes 0.5 s.
 const BATCH: usize = 10;
 const MAX_TEXT: usize = 256 * 1024;
@@ -42,6 +43,8 @@ struct Machine {
     ssh: String,
     may_write_to: Option<Vec<String>>,
     command: Option<String>,
+    /// A shell command on the hub. The bridge calls ssh only when it succeeds.
+    only_if: Option<String>,
 }
 
 /// What the hub told this machine.
@@ -121,6 +124,8 @@ struct Response {
 
 #[derive(Serialize, Deserialize, Default)]
 struct Status {
+    #[serde(default)]
+    off: bool,
     contact: u128,
     error: String,
     waiting: usize,
@@ -305,27 +310,47 @@ pub fn known() -> Vec<(String, String)> {
     known
 }
 
+pub fn is_hub() -> Result<bool> {
+    Ok(config()?.is_some())
+}
+
+/// The output of the service on macOS.
+pub fn log_path() -> Result<PathBuf> {
+    Ok(state()?.join("bridge/service.log"))
+}
+
+/// Whether a bridge process holds the lock now.
+pub fn runs() -> Result<bool> {
+    Ok(lock("lock")?.is_none())
+}
+
+/// Whether a file that each pass writes is recent. Covers `--once` in a loop.
+fn recent(path: Result<PathBuf>) -> bool {
+    path.and_then(|path| Ok(path.metadata()?.modified()?))
+        .is_ok_and(|time| time.elapsed().unwrap_or_default() < Duration::from_secs(60))
+}
+
 /// Whether this machine has a hub or is one.
 pub fn configured() -> Result<bool> {
     Ok(config()?.is_some() || peer().is_some())
 }
 
 /// Put a message for another machine in its outbox. Returns the ID, the file
-/// and a warning for the sender.
+/// and the warnings for the sender.
 pub fn queue(
     task: &str,
     from: &str,
     to: &str,
     machine: &str,
     text: &str,
-) -> Result<(String, PathBuf, Option<String>)> {
+) -> Result<(String, PathBuf, Vec<String>)> {
     machine_name(machine)?;
     agent_name(to)?;
     agent_name(from)?;
     if text.len() > MAX_TEXT {
         return Err("A message for another machine holds 256 KiB at most.".into());
     }
-    let mut warning = None;
+    let mut warnings = Vec::new();
     let own = if let Some(config) = config()? {
         let Some(target) = config.machines.get(machine) else {
             let names: Vec<_> = config.machines.keys().map(String::as_str).collect();
@@ -337,9 +362,16 @@ pub fn queue(
         };
         let allowed = target.may_write_to.as_deref().unwrap_or_default();
         if from != "user" && !allowed.iter().any(|name| name == from) {
-            warning = Some(format!(
+            warnings.push(format!(
                 "{to}@{machine} cannot answer: {from} is not in may_write_to of {machine}."
             ));
+        }
+        if !runs()? && !recent(status_path(machine)) {
+            warnings.push(
+                "The bridge does not run, so the message waits. \
+                 Start it with: herdr-shepherd --bridge-service install"
+                    .into(),
+            );
         }
         config.name
     } else {
@@ -353,6 +385,11 @@ pub fn queue(
                 peer.agents.join(", ")
             )
             .into());
+        }
+        if !recent(state().map(|state| state.join("bridge/peer.json"))) {
+            warnings.push(format!(
+                "The bridge on {machine} did not call for a minute, so the message waits."
+            ));
         }
         peer.machine
     };
@@ -371,7 +408,7 @@ pub fn queue(
             reason: None,
         },
     )?;
-    Ok((id, path, warning))
+    Ok((id, path, warnings))
 }
 
 /// Check and store a message of another machine. `None` means: try again later.
@@ -642,19 +679,44 @@ fn status_of(machine: &str) -> Status {
         .unwrap_or_default()
 }
 
+/// Whether ssh may call the machine. A call can start a machine that is off.
+fn is_on(machine: &Machine) -> Result<bool> {
+    let Some(check) = &machine.only_if else {
+        return Ok(true);
+    };
+    let output = process::output(Command::new("/bin/sh").args(["-c", check]), SSH_LIMIT)
+        .map_err(|error| format!("only_if failed. {error}"))?;
+    Ok(output.status.success())
+}
+
 /// One pass for one machine. Records the result and returns the error.
 fn visit(hub: &str, name: &str, machine: &Machine) -> String {
     let mut status = status_of(name);
-    let before = status.error.clone();
-    status.error = pass(hub, name, machine, &mut status)
+    let before = (status.off, status.error.clone());
+    let result = is_on(machine).and_then(|on| {
+        status.off = !on;
+        if on {
+            pass(hub, name, machine, &mut status)
+        } else {
+            expire(name)
+        }
+    });
+    status.error = result
         .err()
         .map(|error| one_line(&error.to_string()))
         .unwrap_or_default();
-    if status.error != before {
+    if (status.off, &status.error) != (before.0, &before.1) {
         match status.error.as_str() {
+            "" if status.off => println!("{name}: off."),
             "" => println!("{name}: connected again."),
             error => println!("{name}: {error}"),
         }
+    }
+    // The service appends to its log without an end.
+    if let Ok(log) = log_path().and_then(|path| Ok(OpenOptions::new().append(true).open(path)?))
+        && log.metadata().is_ok_and(|data| data.len() > 1024 * 1024)
+    {
+        let _ = log.set_len(0);
     }
     if let Err(error) = status_path(name).and_then(|path| write_atomic(&path, &status)) {
         eprintln!("herdr-shepherd: {error}");
@@ -669,7 +731,9 @@ pub fn run(once: bool) -> Result<()> {
             config_path().unwrap_or_default().display()
         )
     })?;
-    let _lock = lock("lock")?.ok_or("A bridge already runs.")?;
+    let mut lock = lock("lock")?.ok_or("A bridge already runs.")?;
+    lock.set_len(0)?;
+    lock.write_all(VERSION.as_bytes())?;
     if !once {
         println!(
             "The bridge runs for {}. Ctrl+C stops it.",
@@ -747,15 +811,18 @@ fn refusals(machine: &str) -> Result<()> {
 
 pub fn status() -> Result<()> {
     if let Some(config) = config()? {
-        let stopped = lock("lock")?.is_some();
-        println!(
-            "The bridge {}.",
-            if stopped { "does not run" } else { "runs" }
-        );
+        let runs = runs()?;
+        println!("The bridge {}.", if runs { "runs" } else { "does not run" });
+        // An update replaces the file, but not the process.
+        let version = fs::read_to_string(state()?.join("bridge/lock")).unwrap_or_default();
+        if runs && version != VERSION {
+            println!("It runs another version than {VERSION}. Restart it to use the update.");
+        }
         for name in config.machines.keys() {
             expire(name)?;
             let status = status_of(name);
             let reach = match status.error.as_str() {
+                "" if status.off => "off".to_owned(),
                 "" if status.contact > 0 => "reachable".to_owned(),
                 "" => "not contacted".to_owned(),
                 error => format!("unreachable: {error}"),

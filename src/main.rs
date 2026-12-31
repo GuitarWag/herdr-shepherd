@@ -8,6 +8,7 @@ mod join;
 mod launcher;
 mod mail;
 mod process;
+mod service;
 mod template;
 mod view;
 
@@ -114,6 +115,8 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         ["--bridge"] => return bridge::run(false),
         ["--bridge", "--once"] => return bridge::run(true),
         ["--bridge-status"] => return bridge::status(),
+        ["--bridge-service", command] => return service::run(command),
+        ["--bridge-service"] => return service::run(""),
         // Internal: the other end of one SSH call.
         ["--bridge-serve"] => return bridge::serve(),
         _ => {}
