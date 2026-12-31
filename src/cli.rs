@@ -43,6 +43,12 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   --boss-model M                 Override the boss model.
   --worker-model M               Override every worker model.
   --model M                      Override all models.
+  --boss-effort LEVEL            The effort level of the boss.
+  --worker-effort LEVEL          The effort level of all workers. Repeat for one level for
+                                 each worker, in order. default keeps the agent's own level.
+                                 claude: low, medium, high, xhigh, max. pi: off, minimal, low,
+                                 medium, high, xhigh. codex: minimal through persistent, by
+                                 model. opencode has no effort level.
   --dry-run                      Print commands without creating panes.
   --version                      Print the package version.
   --install [check]              Install or check the command and skill links.
@@ -76,7 +82,8 @@ Running agents cannot change their model, folder, or agent type when they join.
 Claude defaults: fable for the boss, opus for workers.
 Codex defaults: gpt-6-astra for the boss, gpt-6.1-sol for workers.
 pi uses its configured default model. opencode without a model uses its own default.
-A template has repo, and optional base, boss and workers. Options override it.
+A template has repo, and optional base, boss, workers, boss_effort and worker_efforts.
+Options override it. A level in a template applies only to the agents of the template.
 --branch-name reuses a branch from local or origin, or makes it from the base.
 The task name defaults to the branch name, and then to the template name.";
 
@@ -102,6 +109,9 @@ pub struct Options {
     pub worker_models: Vec<String>,
     pub boss_model: String,
     pub worker_model: String,
+    /// An empty effort level keeps the level of the agent.
+    pub boss_effort: String,
+    pub worker_efforts: Vec<String>,
     pub change_directory: bool,
     /// The --send target, and the message ID of --read or --reply.
     pub to: String,
@@ -124,6 +134,45 @@ pub fn agent(value: &str) -> Result<()> {
     } else {
         Err(format!("unsupported agent: {value}").into())
     }
+}
+
+/// Refuse a level that the agent does not know. Claude Code and Codex start
+/// with a wrong level and give no error.
+pub fn check_effort(agent: &str, level: &str) -> Result<()> {
+    let levels: &[&str] = match agent {
+        _ if level.is_empty() => return Ok(()),
+        "claude" => &["low", "medium", "high", "xhigh", "max"],
+        "codex" => &[
+            "minimal",
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max",
+            "ultra",
+            "persistent",
+        ],
+        "pi" => &["off", "minimal", "low", "medium", "high", "xhigh"],
+        _ => {
+            return Err(format!(
+                "{agent} has no option for an effort level. Set the level in its own configuration."
+            )
+            .into());
+        }
+    };
+    if !levels.contains(&level) {
+        return Err(format!(
+            "{agent} has no effort level {level}. Levels: {}",
+            levels.join(", ")
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// The word `default` lets a list skip a worker.
+fn effort(level: &str) -> String {
+    if level == "default" { "" } else { level }.to_owned()
 }
 
 /// Split `AGENT[:MODEL]`. The agent rejects an unknown model itself.
@@ -170,6 +219,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         worker_models: Vec::new(),
         boss_model: String::new(),
         worker_model: String::new(),
+        boss_effort: String::new(),
+        worker_efforts: Vec::new(),
         change_directory: false,
         to: String::new(),
         message: None,
@@ -193,7 +244,7 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         match option {
             "--workers" | "--cwd" | "--boss-agent" | "--worker-agent" | "--boss-model"
             | "--worker-model" | "--model" | "--under" | "--template" | "--branch-name"
-            | "--destination" | "--workspace" => {
+            | "--destination" | "--workspace" | "--boss-effort" | "--worker-effort" => {
                 index += 1;
                 let value = args
                     .get(index)
@@ -201,7 +252,9 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     .ok_or_else(|| format!("{option} requires a value"))?;
                 match option {
                     "--workers" | "--boss-agent" | "--boss-model" | "--under" | "--template"
-                    | "--branch-name" | "--destination" | "--workspace" => create_options = true,
+                    | "--branch-name" | "--destination" | "--workspace" | "--boss-effort" => {
+                        create_options = true
+                    }
                     "--cwd" => options.change_directory = true,
                     _ => worker_options = true,
                 }
@@ -212,6 +265,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     "--worker-agent" => worker_entries.push(value.clone()),
                     "--boss-model" => options.boss_model = value.clone(),
                     "--worker-model" => options.worker_model = value.clone(),
+                    "--boss-effort" => options.boss_effort = effort(value),
+                    "--worker-effort" => options.worker_efforts.push(effort(value)),
                     "--under" => options.under = value.clone(),
                     "--template" => template_name = value.clone(),
                     "--branch-name" => branch = value.clone(),
@@ -291,8 +346,16 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         let template = template::load(&template_name)?;
         options.cwd = template::expand_home(&template.repo)?;
         base = template.base;
+        // A level fits the agent that the template names, not another one.
         if boss_entry.is_empty() {
             boss_entry = template.boss.unwrap_or_default();
+            if !args.iter().any(|arg| arg == "--boss-effort") {
+                options.boss_effort = effort(&template.boss_effort.unwrap_or_default());
+            }
+        }
+        if worker_entries.is_empty() && options.worker_efforts.is_empty() {
+            let levels = template.worker_efforts.unwrap_or_default();
+            options.worker_efforts = levels.iter().map(|level| effort(level)).collect();
         }
         if let Some(entries) = template.workers.filter(|_| worker_entries.is_empty()) {
             workers.get_or_insert(entries.len().to_string());
@@ -388,14 +451,17 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
             if create_options {
                 return Err("--add-worker does not accept boss options or --workers".into());
             }
-            if options.worker_agents.len() > 1 {
-                return Err("--add-worker accepts one --worker-agent".into());
+            if options.worker_agents.len() > 1 || options.worker_efforts.len() > 1 {
+                return Err(
+                    "--add-worker accepts one --worker-agent and one --worker-effort".into(),
+                );
             }
         }
         Operation::Create if options.director => {
             if workers.is_some() || worker_options {
                 return Err("--director accepts no workers or worker options".into());
             }
+            check_effort(&options.boss_agent, &options.boss_effort)?;
         }
         Operation::Create => {
             let count = if let Some(value) = workers {
@@ -421,6 +487,8 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                 options.worker_agents = vec![selected; count];
                 options.worker_models = vec![model; count];
             }
+            check_effort(&options.boss_agent, &options.boss_effort)?;
+            options.expand_efforts()?;
         }
         _ => {}
     }
@@ -452,6 +520,29 @@ pub fn opencode_session(args: &[String], model: &str) -> Option<Vec<String>> {
 }
 
 impl Options {
+    /// Give each worker its effort level, and check it.
+    pub fn expand_efforts(&mut self) -> Result<()> {
+        let count = self.worker_agents.len();
+        if self.worker_efforts.len() <= 1 {
+            let level = self.worker_efforts.pop().unwrap_or_default();
+            self.worker_efforts = vec![level; count];
+        }
+        if self.worker_efforts.len() != count {
+            return Err(format!(
+                "Give one effort level for all workers, or one for each of the {count} workers."
+            )
+            .into());
+        }
+        for (agent, level) in self.worker_agents.iter().zip(&self.worker_efforts) {
+            check_effort(agent, level)?;
+        }
+        Ok(())
+    }
+
+    pub fn worker_effort(&self, index: usize) -> &str {
+        self.worker_efforts.get(index).map_or("", String::as_str)
+    }
+
     /// The entry model wins over --worker-model and --model.
     pub fn worker_model(&self, index: usize) -> &str {
         match self.worker_models.get(index) {
@@ -473,7 +564,14 @@ pub fn default_model(agent: &str, lead: bool) -> &'static str {
     }
 }
 
-pub fn launch_args(options: &Options, agent: &str, name: &str, model: &str) -> Result<Vec<String>> {
+pub fn launch_args(
+    options: &Options,
+    agent: &str,
+    name: &str,
+    model: &str,
+    effort: &str,
+) -> Result<Vec<String>> {
+    check_effort(agent, effort)?;
     let director = options.director;
     let boss = director || name == format!("{}-boss", options.task);
     let skill = package_root()?.join("skills/herdr-shepherd/SKILL.md");
@@ -536,6 +634,12 @@ Report each result with: herdr-shepherd {task} --send boss --message \"RESULT\".
     } else if !model.is_empty() {
         args.extend(["--model".into(), model.into()]);
     }
+    match agent {
+        _ if effort.is_empty() => {}
+        "claude" => args.extend(["--effort".into(), effort.into()]),
+        "pi" => args.extend(["--thinking".into(), effort.into()]),
+        _ => args.extend(["-c".into(), format!("model_reasoning_effort={effort}")]),
+    }
     args.push(prompt);
     Ok(args)
 }
@@ -590,8 +694,15 @@ pub fn wait_for_prompt(pane: &str) -> Result<()> {
     }
 }
 
-fn launch(options: &Options, pane: &str, agent: &str, name: &str, model: &str) -> Result<()> {
-    let args = launch_args(options, agent, name, model)?;
+fn launch(
+    options: &Options,
+    pane: &str,
+    agent: &str,
+    name: &str,
+    model: &str,
+    effort: &str,
+) -> Result<()> {
+    let args = launch_args(options, agent, name, model, effort)?;
     let mut command = process::shell_command(&args);
     if let Some(session) = opencode_session(&args, model) {
         command = format!("{} && {command}", process::shell_command(&session));
@@ -690,6 +801,7 @@ pub fn create(options: &Options) -> Result<()> {
         &options.boss_agent,
         &name,
         &options.boss_model,
+        &options.boss_effort,
     )?;
     rename_agent(options, &boss, &name)?;
     println!("{role}  {boss}  {}", options.boss_agent);
@@ -725,7 +837,14 @@ pub fn create(options: &Options) -> Result<()> {
         let pane = &panes[index];
         let name = format!("{}-w{}", options.task, index + 1);
         process::run(options.dry, &["pane", "rename", pane, &name])?;
-        launch(options, pane, agent, &name, options.worker_model(index))?;
+        launch(
+            options,
+            pane,
+            agent,
+            &name,
+            options.worker_model(index),
+            options.worker_effort(index),
+        )?;
         rename_agent(options, pane, &name)?;
         println!("w{}    {pane}  {agent}", index + 1);
     }

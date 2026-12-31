@@ -122,8 +122,11 @@ pub fn run(options: &Options) -> Result<()> {
         if !requested.is_empty() && requested != current_agent {
             return Err(format!("The current pane already runs {current_agent}.").into());
         }
-        if !options.worker_model(0).is_empty() || options.change_directory {
-            return Err("Model and directory options require a shell pane.".into());
+        if !options.worker_model(0).is_empty()
+            || !options.worker_effort(0).is_empty()
+            || options.change_directory
+        {
+            return Err("Model, effort and directory options require a shell pane.".into());
         }
     }
     let selected = if !current_agent.is_empty() {
@@ -174,7 +177,13 @@ pub fn run(options: &Options) -> Result<()> {
     {
         return Err(format!("The worker name is not unique: {name}").into());
     }
-    let argv = cli::launch_args(options, selected, &name, options.worker_model(0))?;
+    let argv = cli::launch_args(
+        options,
+        selected,
+        &name,
+        options.worker_model(0),
+        options.worker_effort(0),
+    )?;
     if !options.dry {
         rename_agent(&pane, &name, &lock)?;
         process::herdr(&["pane", "rename", &pane, &name])?;

@@ -129,14 +129,39 @@ A model in an agent entry, such as `codex:gpt-6.1-sol`, overrides these options 
 The agent command rejects a model that it does not support.
 Select models that your account and each selected agent support.
 
+### Effort level
+
+```sh
+herdr-shepherd my-task --boss-agent claude --boss-effort high \
+  --worker-agent claude:opus --worker-agent codex --worker-agent pi \
+  --worker-effort max --worker-effort low --worker-effort default
+```
+
+One `--worker-effort` applies to all workers. Repeat it to give one level to each worker, in order.
+The word `default` keeps the level that the agent selects itself.
+`AGENT:MODEL` has no part for the level.
+
+| Agent | Levels | Option that herdr-shepherd gives to the agent |
+| --- | --- | --- |
+| Claude Code | `low`, `medium`, `high`, `xhigh`, `max` | `--effort` |
+| Codex | `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, `persistent` | `-c model_reasoning_effort=LEVEL` |
+| pi | `off`, `minimal`, `low`, `medium`, `high`, `xhigh` | `--thinking` |
+| opencode | none | herdr-shepherd refuses the level |
+
+herdr-shepherd refuses an unknown level before it opens a pane.
+Each model supports only some of these levels. Select a level that your model supports.
+In a template, use `boss_effort: high` and `worker_efforts: [max, low]`.
+herdr-shepherd 0.8.0 and older refuses a template file with these fields.
+
+### Agent options
+
 Codex starts with `--approve-for-me`.
 This retains the workspace sandbox and uses automatic approval review.
 opencode starts with `--auto`, which approves each permission that the configuration does not deny.
 opencode 2 sends the first prompt through its shared background service, which uses the `model` key in `~/.config/opencode/opencode.json`.
 Without that key, opencode selects a default from its configured providers, and that default can be a provider that you cannot use.
 Set the key, for example `"model": "yld/glm-5.3-flash"`, and run `opencode service restart`.
-A team cannot give different opencode agents different models.
-Shepherd rejects a model for opencode, from an agent entry or from `--model`, `--boss-model` or `--worker-model`.
+With a model from an option, herdr-shepherd first creates the session with `opencode run -m MODEL`, and then opens it.
 pi starts with `--name` and the session name.
 Socket access can require approval from the agent's permission controls.
 

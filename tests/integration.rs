@@ -740,6 +740,147 @@ fn agent_entries_select_models_in_a_mixed_list() {
     assert_eq!(models(&f.launches()), ["fable", "one-model", "one-model"]);
 }
 
+fn effort_levels_reach_each_agent() {
+    let f = Fixture::new();
+    let agents = [
+        "--worker-agent",
+        "claude:opus",
+        "--worker-agent",
+        "codex",
+        "--worker-agent",
+        "pi",
+    ];
+    let mut args = vec!["efforts", "--boss-effort", "max"];
+    args.extend(agents);
+    args.extend([
+        "--worker-effort",
+        "default",
+        "--worker-effort",
+        "ultra",
+        "--worker-effort",
+        "off",
+    ]);
+    status(&f.run(&args), 0);
+    let launches = f.launches();
+    let has = |index: usize, part: [&str; 2]| launches[index].windows(2).any(|pair| pair == part);
+    assert!(has(0, ["--effort", "max"]), "{launches:?}");
+    assert!(has(1, ["--model", "opus"]) && !launches[1].contains(&"--effort".into()));
+    assert!(
+        has(2, ["-c", "model_reasoning_effort=ultra"]),
+        "{launches:?}"
+    );
+    assert!(has(3, ["--thinking", "off"]), "{launches:?}");
+    f.clear_calls();
+    status(
+        &f.run(&["one", "--workers", "2", "--worker-effort", "low"]),
+        0,
+    );
+    let launches = f.launches();
+    assert!(!launches[0].contains(&"--effort".into()));
+    assert!(
+        launches[1..]
+            .iter()
+            .all(|args| args.windows(2).any(|p| p == ["--effort", "low"]))
+    );
+    f.clear_calls();
+    for (args, text) in [
+        (
+            vec!["--boss-agent", "opencode", "--boss-effort", "high"],
+            "opencode has no option",
+        ),
+        (
+            vec!["--worker-agent", "opencode", "--worker-effort", "high"],
+            "opencode has no option",
+        ),
+        (
+            vec!["--boss-effort", "ultra"],
+            "claude has no effort level ultra. Levels: low",
+        ),
+        (
+            vec!["--worker-agent", "pi", "--worker-effort", "max"],
+            "pi has no effort level max",
+        ),
+        (
+            vec!["--worker-effort", "low", "--worker-effort", "high"],
+            "each of the 3 workers",
+        ),
+        (
+            vec!["--director", "--worker-effort", "low"],
+            "accepts no workers",
+        ),
+        (
+            vec!["--team", "--boss-effort", "low"],
+            "accepts only --json",
+        ),
+    ] {
+        let result = f.run(&[&["bad"], &args[..]].concat());
+        status(&result, 2);
+        assert!(stderr(&result).contains(text), "{}", stderr(&result));
+    }
+    assert!(f.mutations().is_empty());
+}
+
+fn template_sets_effort_levels_for_its_own_agents() {
+    let f = Fixture::new();
+    let folder = f.home.join(".config/herdr-shepherd");
+    fs::create_dir_all(&folder).unwrap();
+    let text = format!(
+        "t:\n  repo: {}\n  boss: claude\n  workers: [codex, pi]\n  boss_effort: high\n  worker_efforts: [low, default]\n",
+        f.root.display()
+    );
+    fs::write(folder.join("templates.yaml"), text).unwrap();
+    status(&f.run(&["one", "--template", "t"]), 0);
+    let launches = f.launches();
+    assert!(launches[0].contains(&"high".into()));
+    assert!(launches[1].contains(&"model_reasoning_effort=low".into()));
+    assert!(!launches[2].contains(&"--thinking".into()));
+    f.clear_calls();
+    status(
+        &f.run(&[
+            "two",
+            "--template",
+            "t",
+            "--boss-agent",
+            "opencode",
+            "--worker-agent",
+            "opencode",
+        ]),
+        0,
+    );
+    f.clear_calls();
+    status(
+        &f.run(&[
+            "three",
+            "--template",
+            "t",
+            "--boss-effort",
+            "default",
+            "--worker-effort",
+            "high",
+        ]),
+        0,
+    );
+    let launches = f.launches();
+    assert!(!launches[0].contains(&"--effort".into()));
+    assert!(launches[2].contains(&"high".into()));
+}
+
+fn add_worker_accepts_an_effort_level_from_a_shell_pane() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[]);
+    status(&f.run(&["--add-worker", "--worker-effort", "xhigh"]), 0);
+    assert!(
+        f.agent_args()
+            .windows(2)
+            .any(|pair| pair == ["--effort", "xhigh"])
+    );
+    let mut f = Fixture::new();
+    f.team(Some("claude"), None, &[]);
+    let result = f.run(&["--add-worker", "--worker-effort", "xhigh"]);
+    status(&result, 2);
+    assert!(stderr(&result).contains("require a shell pane"));
+}
+
 fn entry_models_win_over_model_options() {
     let f = Fixture::new();
     status(
@@ -2721,6 +2862,9 @@ fn main() {
         agent_entries_select_models_in_a_mixed_list,
         pi_and_opencode_use_their_own_options,
         opencode_model_creates_the_session_first,
+        effort_levels_reach_each_agent,
+        template_sets_effort_levels_for_its_own_agents,
+        add_worker_accepts_an_effort_level_from_a_shell_pane,
         entry_models_win_over_model_options,
         zero_workers_and_explicit_models,
         model_and_initial_prompt_remain_single_arguments,

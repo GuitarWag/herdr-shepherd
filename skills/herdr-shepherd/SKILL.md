@@ -72,10 +72,15 @@ Use `--model` to override the models for both roles.
 The worker model override applies to every worker, including different agent types.
 Use model overrides with agent types that support the selected model.
 
+`--boss-effort LEVEL` and `--worker-effort LEVEL` set the effort level.
+One `--worker-effort` applies to all workers. Repeat it for one level for each worker, and use `default` to skip one.
+Claude Code accepts low, medium, high, xhigh and max. pi accepts off, minimal, low, medium, high and xhigh.
+Codex accepts minimal through persistent, and its model limits them. opencode has no effort level, and the command refuses it.
+
 ## Start from a template
 
 The user can save teams in `~/.config/herdr-shepherd/templates.yaml`.
-Each template has a `repo` field, and optional `base`, `boss`, and `workers` fields.
+Each template has a `repo` field, and optional `base`, `boss`, `workers`, `boss_effort`, and `worker_efforts` fields.
 Use a template to start a team in a new git worktree:
 
 ```sh

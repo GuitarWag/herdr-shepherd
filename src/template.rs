@@ -9,6 +9,8 @@ pub struct Template {
     pub base: Option<String>,
     pub boss: Option<String>,
     pub workers: Option<Vec<String>>,
+    pub boss_effort: Option<String>,
+    pub worker_efforts: Option<Vec<String>>,
 }
 
 pub struct Worktree {
