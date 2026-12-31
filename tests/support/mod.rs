@@ -162,13 +162,11 @@ pub fn output(mut command: Command, input: &str) -> Output {
             child => break child.unwrap(),
         }
     });
-    child
-        .0
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(input.as_bytes())
-        .unwrap();
+    // A command that refuses can exit before it reads.
+    match child.0.stdin.take().unwrap().write_all(input.as_bytes()) {
+        Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => {}
+        result => result.unwrap(),
+    }
     let mut out = child.0.stdout.take().unwrap();
     let mut err = child.0.stderr.take().unwrap();
     let out = thread::spawn(move || {
