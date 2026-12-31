@@ -129,6 +129,15 @@ Repeat registration keeps the same name.
 The command requires a valid `HERDR_PANE_ID`; it never substitutes the focused pane.
 If the pane ID is stale, run the command from the target herdr shell.
 
+A boss can add workers to its own running team:
+
+```sh
+herdr-shepherd my-task --add-workers 2
+```
+
+The command opens the panes beside the boss, starts the agents and prints their names.
+They use the worker agent, model and effort level of the team, unless `--worker-agent`, `--worker-model` or `--worker-effort` overrides them.
+
 ## Identify the agents
 
 ```sh

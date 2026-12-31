@@ -22,6 +22,8 @@ const HELP: &str = "usage: herdr-shepherd [<task>] [options]
   -h, --help                     Show this help.
   --interactive                  Open the launcher. Piped input uses text prompts.
   --add-worker                   Use the current herdr pane as a worker.
+  --add-workers N                Open N more workers beside the boss of a running team, with
+                                 the worker agent, model and effort level of the team.
   --director                     Start a director that manages bosses, with no workers.
   --under NAME                   Report this boss to the director NAME-director.
   --team                         Show the team across tabs.
@@ -70,8 +72,8 @@ One --worker-agent applies to all workers. Multiple entries define each worker.
 A model in an agent entry overrides --boss-model, --worker-model, and --model.
 No arguments opens the board when input and output use a terminal.
 An explicit worker count must match a list with multiple entries.
---team accepts only --json. --add-worker rejects boss options and --workers.
---team, --add-worker, --send and --read infer the task from the boss in the current folder.
+--team accepts only --json. --add-worker and --add-workers reject boss options and --workers.
+--team, --add-worker, --add-workers, --send and --read infer the task from the boss in the current folder.
 Messages live in ~/.local/state/herdr-shepherd/mail/<task>/.
 The cleanup deletes a message 7 days after it was read, and an unread message after 30 days.
 An unread message that it deletes leaves a line in ~/.local/state/herdr-shepherd/log/deleted.jsonl.
@@ -91,6 +93,7 @@ The task name defaults to the branch name, and then to the template name.";
 pub enum Operation {
     Create,
     Join,
+    AddWorkers,
     Team,
     Send,
     Reply,
@@ -105,6 +108,8 @@ pub struct Options {
     pub json: bool,
     pub boss_agent: String,
     pub worker_agents: Vec<String>,
+    /// The --add-workers number.
+    pub added: usize,
     /// The model from each --worker-agent entry. An empty string means no entry model.
     pub worker_models: Vec<String>,
     pub boss_model: String,
@@ -216,6 +221,7 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
         json: false,
         boss_agent: "claude".into(),
         worker_agents: Vec::new(),
+        added: 0,
         worker_models: Vec::new(),
         boss_model: String::new(),
         worker_model: String::new(),
@@ -278,15 +284,24 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                     }
                 }
             }
-            "--team" | "--add-worker" | "--send" | "--reply" | "--read" => {
+            "--team" | "--add-worker" | "--add-workers" | "--send" | "--reply" | "--read" => {
                 if options.operation != Operation::Create {
                     return Err(
-                        "select one of --add-worker, --team, --send, --reply and --read".into(),
+                        "select one of --add-worker, --add-workers, --team, --send, --reply and --read".into(),
                     );
                 }
                 options.operation = match option {
                     "--team" => Operation::Team,
                     "--add-worker" => Operation::Join,
+                    "--add-workers" => {
+                        index += 1;
+                        options.added = args
+                            .get(index)
+                            .and_then(|value| worker_count(value).ok())
+                            .filter(|count| *count > 0)
+                            .ok_or("--add-workers requires a number from 1 through 9999")?;
+                        Operation::AddWorkers
+                    }
                     "--send" => {
                         index += 1;
                         options.to = args
@@ -455,6 +470,14 @@ pub fn parse(args: &[String]) -> Result<Option<Options>> {
                 return Err(
                     "--add-worker accepts one --worker-agent and one --worker-effort".into(),
                 );
+            }
+        }
+        Operation::AddWorkers => {
+            if create_options {
+                return Err("--add-workers does not accept boss options or --workers".into());
+            }
+            if options.worker_agents.len() > 1 && options.worker_agents.len() != options.added {
+                return Err("--add-workers must match the number of --worker-agent entries".into());
             }
         }
         Operation::Create if options.director => {
@@ -644,6 +667,8 @@ Report each result with: herdr-shepherd {task} --send boss --message \"RESULT\".
     Ok(args)
 }
 
+type Split = (usize, Option<usize>, &'static str, f64);
+
 /// The most worker rows in one column. More workers add columns.
 const COLUMN_ROWS: usize = 4;
 
@@ -651,7 +676,7 @@ const COLUMN_ROWS: usize = 4;
 /// (worker index, parent worker or None for the boss, direction, ratio).
 /// herdr gives the parent pane `ratio` of the space. Workers fill the columns
 /// in order, and each column and each row gets an equal share.
-fn layout(count: usize) -> Vec<(usize, Option<usize>, &'static str, f64)> {
+pub fn layout(count: usize) -> Vec<Split> {
     let columns = count.div_ceil(COLUMN_ROWS);
     // The first `count % columns` columns hold one more worker.
     let rows = |column: usize| count / columns + usize::from(column < count % columns);
@@ -672,6 +697,52 @@ fn layout(count: usize) -> Vec<(usize, Option<usize>, &'static str, f64)> {
         }
     }
     splits
+}
+
+/// Open the panes of `splits`. A split without a parent divides `root`.
+pub fn split_panes(root: &str, splits: &[Split], cwd: &str, dry: bool) -> Result<Vec<String>> {
+    let mut panes = vec![String::new(); splits.len()];
+    for (index, parent, direction, ratio) in splits {
+        let source = parent.map_or(root, |parent| panes[parent].as_str());
+        let ratio = format!("{ratio:.4}");
+        let split = [
+            "pane",
+            "split",
+            source,
+            "--direction",
+            direction,
+            "--ratio",
+            &ratio,
+            "--cwd",
+            cwd,
+            "--no-focus",
+        ];
+        panes[*index] = if dry {
+            process::run(true, &split)?;
+            format!("<w{}>", index + 1)
+        } else {
+            string(&process::herdr(&split)?["pane"], "pane_id")?.to_owned()
+        };
+    }
+    Ok(panes)
+}
+
+/// Start the worker `index` of the options in a pane, and register it.
+pub fn start_worker(options: &Options, index: usize, pane: &str, number: u64) -> Result<()> {
+    let agent = &options.worker_agents[index];
+    let name = format!("{}-w{number}", options.task);
+    process::run(options.dry, &["pane", "rename", pane, &name])?;
+    launch(
+        options,
+        pane,
+        agent,
+        &name,
+        options.worker_model(index),
+        options.worker_effort(index),
+    )?;
+    rename_agent(options, pane, &name)?;
+    println!("w{number}    {pane}  {agent}");
+    Ok(())
 }
 
 /// The shell discards input that arrives before its line editor starts.
@@ -791,6 +862,7 @@ pub fn create(options: &Options) -> Result<()> {
     if !options.dry {
         crate::trace::archive(&options.task)?;
         crate::view::set_director(&options.task, &options.under)?;
+        crate::join::record(options)?;
     }
     let role = if options.director { "director" } else { "boss" };
     let name = format!("{}-{role}", options.task);
@@ -806,47 +878,10 @@ pub fn create(options: &Options) -> Result<()> {
     rename_agent(options, &boss, &name)?;
     println!("{role}  {boss}  {}", options.boss_agent);
     // Create every pane first, then start the agents in worker order.
-    let mut panes: Vec<String> = Vec::new();
-    for (index, parent, direction, ratio) in layout(options.worker_agents.len()) {
-        let source = parent.map_or(boss.as_str(), |parent| panes[parent].as_str());
-        let ratio = format!("{ratio:.4}");
-        let split = [
-            "pane",
-            "split",
-            source,
-            "--direction",
-            direction,
-            "--ratio",
-            &ratio,
-            "--cwd",
-            cwd,
-            "--no-focus",
-        ];
-        let pane = if options.dry {
-            process::run(true, &split)?;
-            format!("<w{}>", index + 1)
-        } else {
-            string(&process::herdr(&split)?["pane"], "pane_id")?.to_owned()
-        };
-        if panes.len() <= index {
-            panes.resize(index + 1, String::new());
-        }
-        panes[index] = pane;
-    }
-    for (index, agent) in options.worker_agents.iter().enumerate() {
-        let pane = &panes[index];
-        let name = format!("{}-w{}", options.task, index + 1);
-        process::run(options.dry, &["pane", "rename", pane, &name])?;
-        launch(
-            options,
-            pane,
-            agent,
-            &name,
-            options.worker_model(index),
-            options.worker_effort(index),
-        )?;
-        rename_agent(options, pane, &name)?;
-        println!("w{}    {pane}  {agent}", index + 1);
+    let splits = layout(options.worker_agents.len());
+    let panes = split_panes(&boss, &splits, cwd, options.dry)?;
+    for (index, pane) in panes.iter().enumerate() {
+        start_worker(options, index, pane, index as u64 + 1)?;
     }
     // w1 is in the first column, so its left neighbor is the boss.
     let previous = panes.first().cloned().unwrap_or(boss);

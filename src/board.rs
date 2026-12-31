@@ -299,11 +299,12 @@ impl Board {
             Some(worker) => (optional(worker, "pane_id"), "down", "0.5"),
             None => (optional(boss, "pane_id"), "right", "0.35"),
         };
-        let agent = last
-            .map(|worker| optional(worker, "agent"))
-            .filter(|agent| crate::cli::AGENTS.contains(agent))
-            .unwrap_or("claude")
-            .to_owned();
+        let worker = crate::join::team_worker(&task, last);
+        let agent = worker.agent;
+        let mut entry = agent.clone();
+        if !worker.model.is_empty() {
+            entry += &format!(":{}", worker.model);
+        }
         let split = process::herdr(&[
             "pane",
             "split",
@@ -318,7 +319,7 @@ impl Board {
         ])?;
         let pane = crate::string(&split["pane"], "pane_id")?.to_owned();
         crate::cli::wait_for_prompt(&pane)?;
-        let command = process::shell_command(&[
+        let mut args = vec![
             std::env::current_exe()?
                 .to_str()
                 .ok_or("The command path must use UTF-8.")?
@@ -326,8 +327,12 @@ impl Board {
             task.clone(),
             "--add-worker".into(),
             "--worker-agent".into(),
-            agent.clone(),
-        ]);
+            entry,
+        ];
+        if !worker.effort.is_empty() {
+            args.extend(["--worker-effort".into(), worker.effort]);
+        }
+        let command = process::shell_command(&args);
         if command.chars().any(char::is_control) {
             return Err("The worker command contains a control character.".into());
         }

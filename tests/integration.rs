@@ -865,6 +865,146 @@ fn template_sets_effort_levels_for_its_own_agents() {
     assert!(launches[2].contains(&"high".into()));
 }
 
+fn add_workers_uses_the_choices_of_the_team() {
+    let mut f = Fixture::new();
+    let team = [
+        "--worker-agent",
+        "claude",
+        "--worker-agent",
+        "codex:special",
+        "--worker-effort",
+        "high",
+    ];
+    status(&f.run(&[&["test"], &team[..]].concat()), 0);
+    // herdr reports the folder and type that the fake does not know.
+    let mut agents = f.agents();
+    for agent in agents.as_array_mut().unwrap() {
+        agent["cwd"] = json!(f.root);
+        agent["agent"] = json!("claude");
+        agent["tab_id"] = json!("team-tab");
+    }
+    let last = agents[2]["pane_id"].as_str().unwrap().to_owned();
+    // This worker joined from another tab.
+    agents
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"name": "test-w7", "pane_id": "far", "agent": "pi",
+        "tab_id": "far-tab", "cwd": f.root, "agent_status": "idle"}));
+    f.save_agents(&agents);
+    f.clear_calls();
+    f.env.insert("HERDR_PANE_ID".into(), "boss-pane".into());
+    let result = f.run(&["--add-workers", "2", "--dry-run"]);
+    status(&result, 0);
+    assert!(f.mutations().is_empty());
+    let result = f.run(&["--add-workers", "2"]);
+    status(&result, 0);
+    assert!(stdout(&result).contains("w8 ") && stdout(&result).contains("w9 "));
+    let splits: Vec<_> = f
+        .calls()
+        .into_iter()
+        .filter(|call| call[..2] == ["pane", "split"])
+        .collect();
+    assert_eq!(splits.len(), 2);
+    assert_eq!(splits[0][2], last);
+    assert_eq!(
+        splits[0][3..7],
+        ["--direction", "down", "--ratio", "0.3333"]
+    );
+    assert_eq!(splits[1][6], "0.5000");
+    for launch in f.launches() {
+        assert_eq!(launch[0], "codex");
+        assert!(
+            launch.windows(2).any(|pair| pair == ["--model", "special"]),
+            "{launch:?}"
+        );
+        assert!(launch.contains(&"model_reasoning_effort=high".into()));
+        assert!(launch.last().unwrap().contains("Your boss is test-boss."));
+    }
+    let agents = f.agents();
+    let names: Vec<_> = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|a| a["name"].as_str())
+        .collect();
+    assert!(
+        names.contains(&"test-w8") && names.contains(&"test-w9"),
+        "{names:?}"
+    );
+    f.clear_calls();
+    status(
+        &f.run(&[
+            "--add-workers",
+            "2",
+            "--worker-agent",
+            "pi",
+            "--worker-agent",
+            "claude",
+        ]),
+        0,
+    );
+    let launches = f.launches();
+    assert_eq!(
+        (launches[0][0].as_str(), launches[1][0].as_str()),
+        ("pi", "claude")
+    );
+    assert!(!launches[1].contains(&"special".into()) && !launches[1].contains(&"--effort".into()));
+}
+
+fn add_workers_works_for_a_team_without_a_record() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[]);
+    status(&f.run(&["test", "--add-workers", "5"]), 0);
+    let calls = f.calls();
+    let splits: Vec<_> = calls
+        .iter()
+        .filter(|call| call[..2] == ["pane", "split"])
+        .collect();
+    // Two columns, the first one beside the boss.
+    assert_eq!(splits.len(), 5);
+    assert_eq!(splits[0][2..5], ["boss-pane", "--direction", "right"]);
+    assert_eq!(models(&f.launches()), vec!["opus"; 5]);
+    f.clear_calls();
+    for args in [
+        vec!["test", "--add-workers", "0"],
+        vec!["test", "--add-workers"],
+        vec!["test", "--add-workers", "2", "--workers", "2"],
+        vec![
+            "test",
+            "--add-workers",
+            "3",
+            "--worker-agent",
+            "pi",
+            "--worker-agent",
+            "pi",
+        ],
+        vec!["test", "--add-workers", "1", "--worker-effort", "ultra"],
+        vec!["missing", "--add-workers", "1"],
+    ] {
+        status(&f.run(&args), 2);
+    }
+    assert!(f.mutations().is_empty());
+}
+
+fn add_workers_closes_unused_panes_after_an_error() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[]);
+    f.env.insert("HERD_TEST_RENAME_ERROR".into(), "1".into());
+    let result = f.run(&["test", "--add-workers", "3"]);
+    status(&result, 2);
+    assert!(
+        stderr(&result).contains("test-w1 did not start"),
+        "{}",
+        stderr(&result)
+    );
+    let closed = f
+        .calls()
+        .iter()
+        .filter(|call| call[..2] == ["pane", "close"])
+        .count();
+    assert_eq!(closed, 2);
+}
+
 fn add_worker_accepts_an_effort_level_from_a_shell_pane() {
     let mut f = Fixture::new();
     f.team(None, None, &[]);
@@ -2864,6 +3004,9 @@ fn main() {
         opencode_model_creates_the_session_first,
         effort_levels_reach_each_agent,
         template_sets_effort_levels_for_its_own_agents,
+        add_workers_uses_the_choices_of_the_team,
+        add_workers_works_for_a_team_without_a_record,
+        add_workers_closes_unused_panes_after_an_error,
         add_worker_accepts_an_effort_level_from_a_shell_pane,
         entry_models_win_over_model_options,
         zero_workers_and_explicit_models,

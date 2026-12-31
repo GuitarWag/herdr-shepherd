@@ -185,6 +185,21 @@ It preserves the running session, model, and folder.
 Registration requires a valid `HERDR_PANE_ID` from the target pane.
 Repeat registration keeps the same worker name.
 
+Add workers to a running team from any pane. The boss can run this command too:
+
+```sh
+herdr-shepherd my-task --add-workers 2
+herdr-shepherd my-task --add-workers 2 --worker-agent codex:gpt-6.1-sol --worker-effort high
+```
+
+The command opens the panes beside the boss, below the last worker there. It starts and registers each agent.
+The workers use the agent, the model and the effort level of the last worker that the team started with.
+`--worker-agent`, `--worker-model` and `--worker-effort` override them, and repeat as for a new team.
+With `--worker-agent AGENT` and no model, the new workers use the default model of that agent.
+A team of version 0.8.0 or older has no record. Its new workers use the agent type of its last worker, and the default model.
+`--dry-run` prints the herdr commands.
+The key `a` on the board uses the same choices for one worker.
+
 Discover members across tabs:
 
 ```sh

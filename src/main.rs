@@ -154,6 +154,7 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         match options.operation {
             cli::Operation::Team => view::show(Some(&options.task), options.json),
             cli::Operation::Join => join::run(&options),
+            cli::Operation::AddWorkers => join::add_workers(options),
             cli::Operation::Create => {
                 if process::piped_text() {
                     return Err(format!(

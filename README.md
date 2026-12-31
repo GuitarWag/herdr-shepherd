@@ -85,6 +85,8 @@ hs --template pay-main --branch-name feat/xyz --destination ~/git/pay-xyz
 
 This command creates the branch `feat/xyz` from `main`, adds the worktree, and starts the team `feat-xyz` in it. If the branch exists locally or on `origin`, the command uses it. Without `--destination`, the worktree goes next to the repo as `<repo>-<branch>`. Without `--branch-name`, the team starts in the repo itself. Options on the command line override the template. `hs` is a short name for `herdr-shepherd`. `--branch-name` also works without a template, with `--cwd` or the current folder as the repo.
 
+To add two workers to a running team, run `herdr-shepherd my-task --add-workers 2`.
+
 ## Follow the work
 
 Run `herdr-shepherd` in another herdr pane to keep the board open while the team works. It refreshes every two seconds and shows the selected agent's screen and unread messages.
