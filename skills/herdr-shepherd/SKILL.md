@@ -237,7 +237,8 @@ herdr-shepherd my-task --send builder-boss@vm --message "Result: ..."
 `--send` reports `Queued` for such a message. The bridge delivers it. Do not send it again.
 If the delivery fails, you get a message from `bridge@<machine>` with the reason.
 If a name is unknown, the error can give the full address. Use that address.
-Do not run `--bridge` or `--bridge-serve`. The user runs the bridge.
+If `--send` warns that the bridge does not run, the message is safe and waits. Tell the user.
+Do not run `--bridge`, `--bridge-serve` or `--bridge-service install`. The user runs the bridge.
 
 ## Direct several teams
 
