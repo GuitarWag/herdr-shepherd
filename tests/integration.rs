@@ -5,6 +5,7 @@ use std::{
     env, fs,
     os::{fd::AsRawFd, unix::fs::symlink},
     path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
     thread,
     time::Duration,
 };
@@ -2290,16 +2291,28 @@ fn main() {
         .find(|arg| !arg.starts_with('-'))
         .map(String::as_str)
         .unwrap_or("");
-    let mut failures = 0;
-    let mut count = 0;
-    for (name, test) in cases.into_iter().filter(|(name, _)| name.contains(filter)) {
-        count += 1;
-        let passed = std::panic::catch_unwind(test).is_ok();
-        println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
-        if !passed {
-            failures += 1;
+    let cases: Vec<_> = cases
+        .into_iter()
+        .filter(|(name, _)| name.contains(filter))
+        .collect();
+    let count = cases.len();
+    // The cases mostly wait, and each has its own home folder.
+    let next = AtomicUsize::new(0);
+    let failed = AtomicUsize::new(0);
+    thread::scope(|scope| {
+        for _ in 0..8 {
+            scope.spawn(|| {
+                while let Some((name, test)) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let passed = std::panic::catch_unwind(test).is_ok();
+                    println!("test {name} ... {}", if passed { "ok" } else { "FAILED" });
+                    if !passed {
+                        failed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            });
         }
-    }
+    });
+    let failures = failed.into_inner();
     println!(
         "\ntest result: {}. {} passed; {failures} failed",
         if failures == 0 { "ok" } else { "FAILED" },
