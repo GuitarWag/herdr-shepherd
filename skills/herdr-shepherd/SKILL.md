@@ -214,6 +214,7 @@ It prints the complete message and marks it read.
 Run `herdr-shepherd my-task --read` without an ID to list the unread messages for this pane.
 The sender sees the file name change to `<id>.read.md` after the read.
 `--send` to an agent that is gone fails and stores nothing. Tell the user, or select another agent.
+`herdr-shepherd --status ID` shows when your message was sent, pointed at and read. Use it before you send the same text again.
 `herdr-shepherd --unread` lists unread mail of all tasks whose receiver is gone.
 The cleanup deletes a message seven days after you read it, and an unread message after 30 days.
 A new team with the same task name starts with an empty mailbox.

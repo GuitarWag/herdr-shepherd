@@ -1,6 +1,6 @@
 //! Work on the mail of all tasks: the cleanup, its log and the lists.
 
-use crate::{Result, cli, mail, optional, process};
+use crate::{Result, bridge, cli, mail, optional, process};
 use serde::{Deserialize, Serialize};
 use std::{
     env,
@@ -14,6 +14,7 @@ use std::{
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
 const KEEP_READ: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+const KEEP_LOG: Duration = Duration::from_secs(90 * 24 * 60 * 60);
 const KEEP_UNREAD: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 #[derive(Serialize, Deserialize, Default)]
@@ -92,7 +93,7 @@ pub fn header(text: &str) -> (&str, &str) {
     (value("From: "), value("To: "))
 }
 
-fn older(path: &Path, limit: Duration) -> bool {
+pub fn older(path: &Path, limit: Duration) -> bool {
     path.metadata()
         .and_then(|data| data.modified())
         .is_ok_and(|time| time.elapsed().unwrap_or_default() > limit)
@@ -109,6 +110,164 @@ fn append(file: &str, event: &Event) -> Result<()> {
         .append(true)
         .open(folder.join(file))?
         .write_all(&line)?;
+    Ok(())
+}
+
+/// Record what happened to a message. A full disk must not stop the mail.
+pub fn log(event: &str, id: &str, task: &str, from: &str, to: &str) {
+    // One file for 30 days, so the cleanup deletes complete files.
+    let file = format!("{}.jsonl", now() / (30 * DAY.as_millis()));
+    let _ = append(
+        &file,
+        &Event {
+            id: id.into(),
+            event: event.into(),
+            at: now(),
+            from: from.into(),
+            to: to.into(),
+            task: task.into(),
+        },
+    );
+}
+
+fn logs() -> Result<Vec<PathBuf>> {
+    let mut paths: Vec<_> = fs::read_dir(state()?.join("log"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| path.extension().is_some_and(|end| end == "jsonl"))
+        .collect();
+    paths.sort();
+    Ok(paths)
+}
+
+fn events(id: &str) -> Result<Vec<Event>> {
+    let mut found = Vec::new();
+    for path in logs()? {
+        let text = fs::read(path)?;
+        found.extend(
+            String::from_utf8_lossy(&text)
+                .lines()
+                .filter(|line| line.contains(id))
+                .filter_map(|line| serde_json::from_str::<Event>(line).ok())
+                .filter(|event| event.id == id),
+        );
+    }
+    Ok(found)
+}
+
+/// Local date and time, with the age.
+fn clock(millis: u128) -> String {
+    let seconds = (millis / 1000) as libc::time_t;
+    let mut parts = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // SAFETY: both pointers are valid, and a null result means no value.
+    let time = unsafe {
+        if libc::localtime_r(&seconds, parts.as_mut_ptr()).is_null() {
+            return ago(millis);
+        }
+        parts.assume_init()
+    };
+    format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} ({})",
+        time.tm_year + 1900,
+        time.tm_mon + 1,
+        time.tm_mday,
+        time.tm_hour,
+        time.tm_min,
+        time.tm_sec,
+        ago(millis)
+    )
+}
+
+/// The file of a message in a mailbox, its task, and whether it was read.
+fn find(id: &str) -> Result<Option<(String, PathBuf, bool)>> {
+    for (task, folder) in mailboxes()? {
+        for (end, read) in [("md", false), ("read.md", true)] {
+            let path = folder.join(format!("{id}.{end}"));
+            if path.is_file() {
+                return Ok(Some((task, path, read)));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Show when a message was sent, pointed at and read.
+pub fn status(id: &str) -> Result<()> {
+    mail::message_id(id)?;
+    let show = |from: &str, to: &str, task: &str, state: &str, pointed: &str, read: &str| {
+        println!("{id}  From: {from}  To: {to}  Task: {task}");
+        println!("State:   {state}");
+        println!("Sent:    {}", clock(sent_at(id)));
+        println!("Pointed: {pointed}");
+        println!("Read:    {read}");
+    };
+    if let Some((machine, message, state)) = bridge::sent(id)? {
+        let time = |time: u128, missing: &str| match time {
+            0 => missing.to_owned(),
+            _ => clock(time),
+        };
+        let missing = if message.delivered > 0 {
+            "no report yet"
+        } else {
+            "no"
+        };
+        show(
+            &message.from,
+            &format!("{}@{machine}", message.to),
+            &message.task,
+            &state,
+            &time(message.pointed, missing),
+            &time(message.read, missing),
+        );
+        if message.delivered > 0 {
+            println!("Arrived: {}", clock(message.delivered));
+        }
+        return Ok(());
+    }
+    let events = events(id)?;
+    let time = |name: &str| {
+        events
+            .iter()
+            .find(|event| event.event == name)
+            .map(|event| clock(event.at))
+    };
+    let file = find(id)?;
+    let (from, to, task) = if let Some((task, path, _)) = &file {
+        let text = String::from_utf8_lossy(&fs::read(path)?).into_owned();
+        let (from, to) = header(&text);
+        (from.to_owned(), to.to_owned(), task.clone())
+    } else if let Some(event) = events.iter().find(|event| !event.from.is_empty()) {
+        (event.from.clone(), event.to.clone(), event.task.clone())
+    } else {
+        return Err(format!("No message {id} is on this machine.").into());
+    };
+    let was_read = file.as_ref().is_some_and(|(_, _, read)| *read);
+    let recorded = time("sent").is_some();
+    let read = time("read");
+    let pointed = time("pointed");
+    let state = if was_read || read.is_some() {
+        "read"
+    } else if file.is_none() {
+        "deleted, and not read"
+    } else if pointed.is_some() {
+        "pointed"
+    } else if recorded && mail::held() {
+        "stored. Mail is held"
+    } else {
+        "stored"
+    };
+    // Mail of older versions has no log.
+    let missing = if recorded { "no" } else { "not recorded" };
+    show(
+        &from,
+        &to,
+        &task,
+        state,
+        &pointed.unwrap_or_else(|| missing.into()),
+        &read.unwrap_or_else(|| if was_read { "not recorded" } else { "no" }.into()),
+    );
     Ok(())
 }
 
@@ -260,6 +419,14 @@ pub fn clean(dry: bool) -> Result<()> {
                 && error.kind() != ErrorKind::NotFound
             {
                 return Err(error.into());
+            }
+        }
+    }
+    if !dry {
+        for path in logs()? {
+            // The only trace of deleted unread mail stays.
+            if !path.ends_with("deleted.jsonl") && older(&path, KEEP_LOG) {
+                let _ = fs::remove_file(path);
             }
         }
     }

@@ -189,6 +189,23 @@ A new team with the same task name starts with an empty mailbox.
 The old mailbox moves to `~/.local/state/herdr-shepherd/closed/<task>/<time>/`.
 Claude Code drops the start of a long typed burst, so the pointer keeps every message complete.
 
+### Follow a message
+
+```sh
+herdr-shepherd --status m1761153600123-4242
+```
+
+The command shows the state of the message and three times:
+
+- `Sent`: the sender stored the message.
+- `Pointed`: herdr-shepherd typed the pointer into the pane of the receiver.
+- `Read`: the receiver opened the message with `--read` or on the board.
+
+A message to another machine has the state `waits for the bridge` until the bridge delivers it.
+The other machine reports the pointer and the read at the next pass. A machine with version 0.8.0 or older reports nothing.
+The times are in `~/.local/state/herdr-shepherd/log/` for 90 days. Mail of an older version shows `not recorded`.
+The sender keeps a copy of each message that it sent to another machine for 14 days.
+
 ### Mail without a receiver
 
 `--send` to an agent that is not alive fails, and its text says that the message is not stored.
@@ -331,6 +348,8 @@ The state is in `~/.local/state/herdr-shepherd/`:
 | Path | Content |
 | --- | --- |
 | `outbox/<machine>/` | Waiting messages, and `.failed.json` files with the reason. |
+| `sent/<machine>/` | Copies of delivered messages with their times, for 14 days. |
+| `bridge/notes/<machine>/` | Reports of pointed and read messages that wait for the bridge. |
 | `bridge/seen/<machine>/` | Receipts that stop duplicates. |
 | `bridge/refused/<machine>/` | Messages that the hub refused. |
 | `bridge/status/<machine>.json` | Last contact and last error, on the hub. |

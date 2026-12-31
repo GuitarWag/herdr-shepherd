@@ -311,6 +311,7 @@ fn place(
             return Ok((path, Pointer::Typed));
         }
         fs::write(&path, format!("From: {from}\nTo: {name}\n\n{text}\n"))?;
+        trace::log("sent", id, task, from, name);
         if note_held(task, name)? {
             return Ok((path, Pointer::Held));
         }
@@ -410,7 +411,32 @@ fn point(dry: bool, pane: &str, pointer: &str) -> Result<()> {
     if !dry {
         std::thread::sleep(Duration::from_millis(500));
     }
-    process::run(dry, &["pane", "send-keys", pane, "Enter"])
+    process::run(dry, &["pane", "send-keys", pane, "Enter"])?;
+    if !dry {
+        log_pointer(pointer);
+    }
+    Ok(())
+}
+
+/// Record the messages that a typed pointer names.
+fn log_pointer(pointer: &str) {
+    let words: Vec<_> = pointer.split(' ').collect();
+    match words[..] {
+        ["Message", id, ..] => happened("pointed", id),
+        // N held message(s) for NAME. Run: herdr-shepherd TASK --read
+        [_, "held", _, _, name, _, _, task, ..] => {
+            for (id, ..) in unread(task, name.trim_end_matches('.')).unwrap_or_default() {
+                happened("pointed", &id);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Log an event of a message, and report it to the machine of the sender.
+fn happened(event: &str, id: &str) {
+    trace::log(event, id, "", "", "");
+    let _ = crate::bridge::note(id, event);
 }
 
 /// The global hold. While it exists, messages are stored without a pointer,
@@ -545,6 +571,7 @@ pub fn open(task: &str, id: &str) -> Result<String> {
             .open(&unread)
             .and_then(|file| file.set_modified(SystemTime::now()));
         fs::rename(&unread, &read)?;
+        happened("read", id);
     } else if !read.is_file() {
         return Err(format!("No message {id} in {}.", dir.display()).into());
     }

@@ -3,7 +3,7 @@
 
 use crate::{
     Result, mail, process,
-    trace::{ago, now},
+    trace::{ago, now, older},
 };
 use serde::{Deserialize, Serialize};
 use std::{
@@ -25,6 +25,7 @@ const BATCH: usize = 10;
 const MAX_TEXT: usize = 256 * 1024;
 const MAX_NAME: usize = 100;
 const MAX_REFUSED: usize = 100;
+const MAX_NOTES: usize = 100;
 /// JSON can write one byte of text as six.
 const MAX_CALL: usize = BATCH * MAX_TEXT * 8;
 const KEEP_MILLIS: u128 = 7 * 24 * 60 * 60 * 1000;
@@ -70,6 +71,27 @@ pub struct Message {
     created: u128,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reason: Option<String>,
+    /// Times that the sender keeps in its copy.
+    #[serde(default)]
+    pub delivered: u128,
+    #[serde(default)]
+    pub pointed: u128,
+    #[serde(default)]
+    pub read: u128,
+}
+
+/// What an agent on the other machine did with a message.
+#[derive(Serialize, Deserialize)]
+struct Note {
+    id: String,
+    event: String,
+    at: u128,
+}
+
+impl Note {
+    fn key(&self) -> String {
+        format!("{}.{}", self.id, self.event)
+    }
 }
 
 /// A code, because text of the other machine must not reach an agent.
@@ -114,6 +136,11 @@ struct Request {
     allowed: Vec<String>,
     messages: Vec<Message>,
     results: Vec<Verdict>,
+    /// Version 0.8.0 does not send or confirm notes.
+    #[serde(default)]
+    notes: Vec<Note>,
+    #[serde(default)]
+    noted: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -123,6 +150,10 @@ struct Response {
     messages: Vec<Message>,
     waiting: usize,
     agents: Vec<String>,
+    #[serde(default)]
+    notes: Vec<Note>,
+    #[serde(default)]
+    noted: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -271,22 +302,121 @@ fn expire(machine: &str) -> Result<()> {
             )?;
         }
     }
-    let old = |path: &Path| {
-        path.metadata()
-            .and_then(|data| data.modified())
-            .is_ok_and(|time| time.elapsed().unwrap_or_default() > KEEP_RECORDS)
-    };
     let state = state()?;
+    // The bridge comes here each 3 s, and the records are many.
+    let marker = state.join("bridge/expired").join(machine);
+    if marker.exists() && !older(&marker, Duration::from_secs(60 * 60)) {
+        return Ok(());
+    }
+    write_atomic(&marker, &"")?;
     for path in files(&outbox(machine)?, ".failed.json")
         .into_iter()
         .chain(files(&state.join("bridge/seen").join(machine), ""))
         .chain(files(&state.join("bridge/refused").join(machine), ".json"))
+        .chain(files(&state.join("bridge/notes").join(machine), ".json"))
+        .chain(files(&state.join("sent").join(machine), ".json"))
     {
-        if old(&path) {
+        if older(&path, KEEP_RECORDS) {
             let _ = fs::remove_file(path);
         }
     }
     Ok(())
+}
+
+/// Keep a report for the machine that sent the message. Its name ends the ID.
+pub fn note(id: &str, event: &str) -> Result<()> {
+    let Some(machine) = id.splitn(3, '-').nth(2) else {
+        return Ok(());
+    };
+    machine_name(machine)?;
+    let note = Note {
+        id: id.into(),
+        event: event.into(),
+        at: now(),
+    };
+    let folder = state()?.join("bridge/notes").join(machine);
+    write_atomic(&folder.join(format!("{}.json", note.key())), &note)
+}
+
+fn notes(machine: &str) -> Result<Vec<Note>> {
+    Ok(files(&state()?.join("bridge/notes").join(machine), ".json")
+        .iter()
+        .take(MAX_NOTES)
+        .filter_map(|path| serde_json::from_slice(&fs::read(path).ok()?).ok())
+        .collect())
+}
+
+/// Delete the reports that the other machine confirmed.
+fn confirm(machine: &str, noted: &[String]) -> Result<()> {
+    for path in files(&state()?.join("bridge/notes").join(machine), ".json") {
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        if noted.iter().any(|key| *key == name) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    Ok(())
+}
+
+/// Write the reports of the other machine into the sent copies.
+fn apply(machine: &str, notes: &[Note]) -> Result<Vec<String>> {
+    let mut noted = Vec::new();
+    for note in notes.iter().take(MAX_NOTES) {
+        noted.push(note.key());
+        if mail::message_id(&note.id).is_err() || note.id.len() > MAX_NAME {
+            continue;
+        }
+        let path = state()?
+            .join("sent")
+            .join(machine)
+            .join(format!("{}.json", note.id));
+        let Some(mut message) = load(&path) else {
+            continue;
+        };
+        let time = match note.event.as_str() {
+            "pointed" => &mut message.pointed,
+            "read" => &mut message.read,
+            _ => continue,
+        };
+        if *time == 0 {
+            *time = note.at.min(now());
+            write_atomic(&path, &message)?;
+        }
+    }
+    Ok(noted)
+}
+
+/// A message to another machine: the machine, the message and its state.
+pub fn sent(id: &str) -> Result<Option<(String, Message, String)>> {
+    let state = state()?;
+    for (folder, end) in [
+        ("outbox", "json"),
+        ("outbox", "failed.json"),
+        ("sent", "json"),
+    ] {
+        for entry in fs::read_dir(state.join(folder))
+            .into_iter()
+            .flatten()
+            .flatten()
+        {
+            let Some(message) = load(&entry.path().join(format!("{id}.{end}"))) else {
+                continue;
+            };
+            let text = if let Some(reason) = &message.reason {
+                format!("not delivered: {reason}")
+            } else if message.read > 0 {
+                "read".into()
+            } else if message.pointed > 0 {
+                "pointed".into()
+            } else if message.delivered > 0 {
+                "delivered".into()
+            } else {
+                "waits for the bridge".into()
+            };
+            let machine = entry.file_name().to_string_lossy().into_owned();
+            return Ok(Some((machine, message, text)));
+        }
+    }
+    Ok(None)
 }
 
 /// The agents that this machine knows on other machines.
@@ -411,6 +541,9 @@ pub fn queue(
             text: text.into(),
             created: now(),
             reason: None,
+            delivered: 0,
+            pointed: 0,
+            read: 0,
         },
     )?;
     Ok((id, path, warnings))
@@ -473,12 +606,17 @@ fn accept(source: &str, message: &Message, allowed: Option<&[String]>) -> Option
     }
 }
 
-/// Remove confirmed messages and fail refused ones.
+/// Move confirmed messages to the sent copies and fail refused ones.
 fn settle(machine: &str, results: &[Verdict]) -> Result<()> {
-    for (path, message) in pending(machine) {
+    let sent = state()?.join("sent").join(machine);
+    for (path, mut message) in pending(machine) {
         if let Some(result) = results.iter().find(|result| result.id == message.id) {
             match &result.refused {
-                None => fs::remove_file(path)?,
+                None => {
+                    message.delivered = now();
+                    write_atomic(&sent.join(format!("{}.json", message.id)), &message)?;
+                    fs::remove_file(path)?;
+                }
                 Some(reason) => fail(machine, &path, message, reason.text())?,
             }
         }
@@ -541,6 +679,8 @@ pub fn serve() -> Result<()> {
         },
     )?;
     settle(&request.hub, &request.results)?;
+    confirm(&request.hub, &request.noted)?;
+    let noted = apply(&request.hub, &request.notes)?;
     expire(&request.hub)?;
     let results = request
         .messages
@@ -559,6 +699,8 @@ pub fn serve() -> Result<()> {
             .map(|(_, message)| message)
             .collect(),
         agents: agent_names().unwrap_or_default(),
+        notes: notes(&request.hub)?,
+        noted,
     };
     println!("{}", serde_json::to_string(&response)?);
     Ok(())
@@ -605,6 +747,7 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
     let allowed = machine.may_write_to.clone().unwrap_or_default();
     expire(name)?;
     let mut results = Vec::new();
+    let mut noted = Vec::new();
     for round in 0..2 {
         let request = Request {
             protocol: PROTOCOL,
@@ -622,6 +765,8 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
                 Vec::new()
             },
             results,
+            notes: notes(name)?,
+            noted,
         };
         let response = call(machine, &request)?;
         status.contact = now();
@@ -632,6 +777,8 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
             .filter(|agent| agent_name(agent).is_ok())
             .collect();
         settle(name, &response.results)?;
+        confirm(name, &response.noted)?;
+        noted = apply(name, &response.notes)?;
         results = Vec::new();
         if round == 1 {
             break;
@@ -645,7 +792,7 @@ fn pass(hub: &str, name: &str, machine: &Machine, status: &mut Status) -> Result
             }
             results.push(verdict);
         }
-        if results.is_empty() {
+        if results.is_empty() && noted.is_empty() {
             break;
         }
     }
@@ -668,6 +815,9 @@ fn record_refused(machine: &str, message: &Message, reason: Refusal) -> Result<(
             text: String::new(),
             created: now(),
             reason: Some(reason.text().into()),
+            delivered: 0,
+            pointed: 0,
+            read: 0,
         },
     )
 }

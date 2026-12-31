@@ -1759,6 +1759,91 @@ fn send_warns_about_a_missing_agent_on_another_machine() {
     assert!(!stdout(&sent).contains("Warning"), "{}", stdout(&sent));
 }
 
+/// The ID in the output of --send.
+fn sent_id(result: &std::process::Output) -> String {
+    status(result, 0);
+    stdout(result).split(' ').nth(1).unwrap().to_owned()
+}
+
+fn status_shows_sent_pointed_and_read() {
+    let mut f = Fixture::new();
+    f.team(None, None, &[1]);
+    let report = |f: &Fixture, id: &str| {
+        let result = f.run(&["--status", id]);
+        status(&result, 0);
+        stdout(&result)
+    };
+    status(&f.run(&["--hold"]), 0);
+    let id = sent_id(&f.run(&["--send", "w1", "--message", "x"]));
+    let text = report(&f, &id);
+    assert!(text.contains("State:   stored. Mail is held\n"), "{text}");
+    assert!(text.contains("Pointed: no\nRead:    no\n"), "{text}");
+    status(&f.run(&["--resume"]), 0);
+    let text = report(&f, &id);
+    assert!(text.contains("State:   pointed\n"), "{text}");
+    assert!(text.contains(" s ago)\nRead:    no\n"), "{text}");
+    let direct = sent_id(&f.run(&["--send", "w1", "--message", "x"]));
+    assert!(report(&f, &direct).contains("State:   pointed\n"));
+    status(&f.run(&["test", "--read", &id]), 0);
+    let text = report(&f, &id);
+    assert!(text.starts_with(&format!(
+        "{id}  From: user  To: test-w1  Task: test\nState:   read\n"
+    )));
+    assert_eq!(text.matches(" s ago)").count(), 3, "{text}");
+    // Mail of an older version has no log.
+    let mail = f.home.join(".local/state/herdr-shepherd/mail/test");
+    fs::write(mail.join("m1-1.read.md"), "From: a\nTo: b\n\nx\n").unwrap();
+    let text = report(&f, "m1-1");
+    assert!(
+        text.contains("Pointed: not recorded\nRead:    not recorded\n"),
+        "{text}"
+    );
+    for args in [["--status", "m9-9"], ["--status", "../x"]] {
+        status(&f.run(&args), 2);
+    }
+    // The log of deleted unread mail stays, and an old log goes.
+    let log = mail.with_file_name("../log");
+    old_file(&log.join("1.jsonl"), "", 91);
+    old_file(&log.join("deleted.jsonl"), "", 91);
+    status(&f.run(&["--clean"]), 0);
+    assert!(!log.join("1.jsonl").exists() && log.join("deleted.jsonl").exists());
+}
+
+fn status_follows_a_message_to_another_machine() {
+    let (mut hub, mut vm) = bridged();
+    status(&hub.run(&["--bridge", "--once"]), 0);
+    let pass = |hub: &Fixture| status(&hub.run(&["--bridge", "--once"]), 0);
+    let state = |machine: &Fixture, id: &str| {
+        let result = machine.run(&["--status", id]);
+        status(&result, 0);
+        stdout(&result)
+            .lines()
+            .nth(1)
+            .unwrap()
+            .replace("State:   ", "")
+    };
+    // Both directions: the hub asks, and the machine asks.
+    let id = sent_id(&send_as(&mut hub, "lead-boss", "builder-boss@vm", "x"));
+    let back = sent_id(&send_as(&mut vm, "builder-boss", "lead-boss@mac", "x"));
+    assert_eq!(state(&hub, &id), "waits for the bridge");
+    assert_eq!(state(&vm, &back), "waits for the bridge");
+    pass(&hub);
+    assert_eq!(state(&hub, &id), "pointed");
+    assert_eq!(state(&vm, &back), "pointed");
+    status(&vm.run(&["builder", "--read", &id]), 0);
+    status(&hub.run(&["lead", "--read", &back]), 0);
+    pass(&hub);
+    assert_eq!(state(&hub, &id), "read");
+    assert_eq!(state(&vm, &back), "read");
+    pass(&hub);
+    assert!(state_files(&vm, "bridge/notes/mac").is_empty());
+    assert!(state_files(&hub, "bridge/notes/vm").is_empty());
+    assert_eq!(state(&vm, &id), "read");
+    let gone = sent_id(&send_as(&mut hub, "lead-boss", "gone-w1@vm", "x"));
+    pass(&hub);
+    assert!(state(&hub, &gone).starts_with("not delivered: No agent"));
+}
+
 fn a_new_installation_cleans_without_a_first_run() {
     let mut f = Fixture::new();
     f.team(None, None, &[1]);
@@ -2547,6 +2632,8 @@ fn main() {
         cleanup_covers_all_tasks_and_logs_unread_mail,
         unread_lists_mail_whose_receiver_is_gone,
         send_warns_about_a_missing_agent_on_another_machine,
+        status_shows_sent_pointed_and_read,
+        status_follows_a_message_to_another_machine,
         a_new_installation_cleans_without_a_first_run,
         send_does_not_wait_for_25000_old_messages,
         stale_pane_id_resolves_the_sender_from_the_process_tree,

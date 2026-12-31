@@ -113,6 +113,8 @@ fn run(args: &[String], viewer: bool) -> Result<()> {
         return Ok(());
     }
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["--status", id] => return trace::status(id),
+        ["--status"] => return Err("--status requires a message ID".into()),
         ["--unread"] => return trace::unread(),
         ["--clean"] => return trace::clean(false),
         ["--clean", "--dry-run"] => return trace::clean(true),
